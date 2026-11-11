@@ -5,6 +5,9 @@ to launch a custom installer.
 
 Alongside various tweaks and mods, the project also includes a custom build of AutoKit, enabling near-native integration of Android Auto and Apple CarPlay with a compatible dongle.
 
+> [!WARNING]
+> This project is provided as-is, with no warranty. It may brick your head unit or otherwise damage your vehicle. Use at your own risk.
+
 ## Compatibility
 
 This project is only compatible with Ford SYNC 2 / MyFordTouch (2010-2016) head units. It has only been tested on firmware version 3.10.
