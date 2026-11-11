@@ -1,0 +1,35 @@
+__pycache__/
+*.pyc
+.venv/
+.vscode/
+.idea/
+
+# Build outputs
+/apps/
+/stick/
+/stick.zip
+*.swf.tmp
+
+# CE build byproducts (collected into apps/ by build.sh)
+payloads/boot_shim/boot_shim.dll
+payloads/chooser/chooser.exe
+payloads/sync2hacks_svc/sync2hacks_svc.exe
+sources/autokit-turbo/*/akboost.dll
+sources/autokit-turbo/*/akbtn.dll
+sources/autokit-turbo/*/akstart.exe
+sources/autokit-turbo/*/avcodec-56.dll
+sources/autokit-turbo/*/avformat-56.dll
+sources/autokit-turbo/*/avutil-54.dll
+sources/autokit-turbo/*/pixel.dll
+sources/autokit-turbo/*/akpre.exe
+sources/autokit-turbo/*/akdebug.exe
+sources/autokit-turbo/*/akdiag.dll
+sources/autokit-turbo/*/libBoxUSB.dll
+sources/autokit-turbo/*/*.o
+sources/autokit-turbo/*/vpuprobe.exe
+sources/autokit-turbo/*/akstart_emu.exe
+sources/autokit-turbo/*/uirun.exe
+
+# Big external binaries
+*.rar
+tools/

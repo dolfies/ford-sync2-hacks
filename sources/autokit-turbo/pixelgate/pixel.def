@@ -1,0 +1,6 @@
+LIBRARY pixel.dll
+EXPORTS
+  CopyPixel
+  MixColor
+  MixPixel
+  MixPixel_Font
