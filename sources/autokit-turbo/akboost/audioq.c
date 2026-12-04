@@ -3,12 +3,12 @@
  * device 7 (which only takes one open stream). Every input rate is resampled
  * to 48 kHz stereo by linear interpolation and summed in the feeder thread.
  *
- * The ring holds a target delay; wireless AA burst-delivers after 0.3-1.2 s
+ * The ring holds a target delay; wireless AA burst-delivers after 0.3-2 s
  * gaps, so playing as it arrives would run the device dry and let the delay
- * grow forever. Each stream buffers to the target first, drops burst audio
- * beyond it on resume, and runs up to 0.3% off rate to shed clock drift.
- * The target adapts to the link's observed jitter (one value for all
- * streams so ducking stays aligned); shorter during calls.
+ * grow forever. Each stream buffers to the target first and runs up to 0.3%
+ * off rate to shed clock drift. The target adapts to the link's observed
+ * gaps (one value for all streams so ducking stays aligned); shorter during
+ * calls.
  */
 #include <windows.h>
 
@@ -27,20 +27,29 @@ typedef MMRESULT (*t_wo_open)(HWAVEOUT *, UINT, const WAVEFORMATEX *, DWORD, DWO
 #define AQ_MAX 8              /* streams */
 #define AQ_TARGET_MS 300      /* delay held in the ring, at least */
 #define AQ_TARGET_CALL_MS 80  /* during a phone call: as low as the link allows */
-#define AQ_STEP_MS 200        /* ran dry mid-stream: this much more delay */
-#define AQ_EXTRA_MAX_MS 900   /* up to 300 + 900 ms */
+#define AQ_STEP_MS 200        /* ran dry mid-stream: at least this much more delay */
+#define AQ_EXTRA_MAX_MS 1700  /* up to 300 + 1700 ms */
 #define AQ_EXTRA_CALL_MS 320  /* in calls up to 80 + 320 ms */
-#define AQ_CALM_MS 60000      /* a minute with every dip this far above empty ... */
+#define AQ_MARGIN_MS 150      /* kept beyond the longest arrival gap */
+#define AQ_KEEP_CALL_MS 800   /* in calls never more than this */
+#define AQ_PKT_MS 100         /* one dongle audio packet (80 ms) and change */
+#define AQ_GAP_MS 100         /* no data for longer: an arrival gap */
+#define AQ_TAIL_MS 250        /* prompt data stopped this long: play what's there */
+#define AQ_STALL_MS 5000      /* the phone quiet for longer: a pause, not a stall */
+#define AQ_AGAIN_MS 300000    /* a stall within this of the last: the link keeps doing it */
+#define AQ_CALM_MS 30000      /* every dip this far above empty for this long ... */
 #define AQ_SPARE_MS 180
-#define AQ_EASE_MS 100        /* ... this much less */
-#define AQ_DROP_MS 250        /* above target + this: skip down to the target */
+#define AQ_EASE_MS 100        /* ... a quarter, at least this, less */
+#define AQ_WIN_MS 1000        /* lowest level kept per window, over the last two */
+#define AQ_DROP_MS 250        /* lowest level above target + this: skip it down */
 #define AQ_DEAD_MS 40         /* within target +- this: exactly 1x speed */
 #define AQ_MAXADJ 196         /* 0.3% of 65536 */
-#define AQ_RING_MS 3000
+#define AQ_RING_MS 4000
 #define AQ_XF 256             /* crossfade output frames on a skip (~5 ms) */
 #define AQ_FADE 128           /* fade in / out output frames */
 #define AQ_IDLE_MS 3000       /* no audio this long: the stream is idle */
 #define AQ_HICCUP_MS 2000     /* ran dry and back within this: the same stream, late */
+#define AQ_STUCK_MS 500       /* no device buffer back for this long: SYNC isn't playing it (no route) */
 #define AQ_FEED_PRIO 240
 #define AQ_UNITY 32768        /* gain, Q15 */
 #define AQ_DUCK 9830          /* ducked: 0.3 (-10.5 dB) */
@@ -59,8 +68,11 @@ typedef struct {
     DWORD frac, avg;            /* position between frames (16.16); smoothed level (frames << 4) */
     DWORD last_tgt;
     BOOL was_call;
+    BOOL prompt;                /* audio comes in utterances */
     BOOL playing, resume;       /* resume: ran dry, waiting to go on */
     DWORD start_at, dry_at;
+    DWORD gap, refill_at;       /* since running dry: longest arrival gap (ms), first data */
+    DWORD wmin[2], win_at;      /* lowest level in this / the last window */
     int fade, fo;               /* fade-in / fade-out output frames left */
     DWORD xrd, xfrac;           /* crossfade after a skip: where we were */
     int xfn, xfi;
@@ -68,7 +80,7 @@ typedef struct {
     CRITICAL_SECTION cs;
     DWORD last_data;
     /* statistics since the last report */
-    DWORD st_t0, st_in, st_out, st_under, st_drops, st_drop_ms, st_lmin, st_lmax, st_lsum, st_ln;
+    DWORD st_t0, st_in, st_out, st_under, st_drops, st_drop_ms, st_lmin, st_lmax, st_lsum, st_ln, st_gap;
     LONG st_adj_sum;
 } AqStream;
 
@@ -83,6 +95,8 @@ static struct {
     short *buf;
     long mix[AQ_CHUNK * 2];
     HANDLE ev;
+    DWORD moved_at;
+    BOOL stuck;
     DWORD st_dry, st_clip;
 } g_out;
 static AqStream *g_st[AQ_MAX];
@@ -90,16 +104,26 @@ static volatile LONG g_nst;
 
 static DWORD g_extra_ms, g_calm_at; /* adaptive part of the delay */
 static DWORD g_dip_ms = 0xFFFFFFFF;  /* least buffered on gap-resume since g_calm_at */
+static DWORD g_stall_at;             /* last stall */
 static t_wo_hdr o_write, o_prepare, o_unprepare;
 static t_wo_h o_close;
 static t_wo_open o_open;
 static BOOL g_aq_ok;
 
+/* At most 40 a minute, so a long drive still logs its late trouble. */
 static void aq_logline(AqStream *s, const char *what, DWORD v)
 {
-    static int lines;
-    if (++lines <= 200)
-        akb_say("audio (%s): %s %lu ms (level %lu ms)", s->name, what, v, s->level * 1000 / s->rate);
+    static DWORD t0, lines;
+    DWORD now = GetTickCount();
+    if (now - t0 >= 60000) {
+        if (lines > 40)
+            akb_say("audio: %lu more lines not logged", lines - 40);
+        t0 = now;
+        lines = 0;
+    }
+    if (++lines <= 40)
+        akb_say("audio (%s): %s %lu ms (level %lu ms, delay %lu ms)", s->name, what, v, s->level * 1000 / s->rate,
+                s->last_tgt * 1000 / s->rate);
 }
 
 static BOOL in_call(void)
@@ -148,17 +172,50 @@ static void aq_quiet(AqStream *s, long *mix, DWORD n)
     }
 }
 
+/* Grow the shared delay, on a repeat to cover the gap if the audio came back late (faster than real time).
+   Returns the frames to keep. Caller holds cs. */
+static DWORD aq_stalled(AqStream *s, BOOL call, BOOL late, DWORD now)
+{
+    BOOL again = g_stall_at && now - g_stall_at < AQ_AGAIN_MS;
+    DWORD ms = s->rate / 1000, base = call ? AQ_TARGET_CALL_MS : AQ_TARGET_MS, tgt;
+    DWORD keep = late && again ? s->gap + AQ_MARGIN_MS : 0, want = g_extra_ms + AQ_STEP_MS;
+    char what[80];
+
+    g_stall_at = now | 1;
+
+    if (keep > base + want)
+        want = keep - base;
+    if (want > AQ_EXTRA_MAX_MS)
+        want = AQ_EXTRA_MAX_MS;
+    g_dip_ms = 0;
+    if (want > g_extra_ms) {
+        g_extra_ms = want;
+        g_calm_at = now;
+        g_dip_ms = 0xFFFFFFFF;
+    }
+    tgt = base + (call && g_extra_ms > AQ_EXTRA_CALL_MS ? AQ_EXTRA_CALL_MS : g_extra_ms);
+    s->last_tgt = tgt * ms;
+    _snprintf(what, sizeof(what) - 1, "no data for %lu ms, then %s%s; delay now", s->gap,
+              late ? "late audio" : "fresh audio", again ? " (again)" : "");
+    what[sizeof(what) - 1] = 0;
+    aq_logline(s, what, tgt);
+    if (keep > (call ? AQ_KEEP_CALL_MS : AQ_RING_MS - 500))
+        keep = call ? AQ_KEEP_CALL_MS : AQ_RING_MS - 500;
+    return (keep > tgt ? keep : tgt) * ms;
+}
+
 /* n output frames of the stream, added to mix. Caller holds cs. */
 static void aq_render(AqStream *s, long *mix, DWORD n)
 {
-    BOOL call = in_call();
-    DWORD ms = s->rate / 1000, i, c, k, tgt, now = GetTickCount(), step = s->step0;
+    BOOL call = in_call(), utter = s->prompt && !call;
+    DWORD ms = s->rate / 1000, i, c, k, tgt, low, now = GetTickCount(), step = s->step0;
     long err, v[2];
     BOOL shrink;
 
     if (g_extra_ms && now - g_calm_at >= AQ_CALM_MS) {
         if (g_dip_ms >= AQ_SPARE_MS) {
-            g_extra_ms = g_extra_ms > AQ_EASE_MS ? g_extra_ms - AQ_EASE_MS : 0;
+            DWORD ease = g_extra_ms / 4 > AQ_EASE_MS ? g_extra_ms / 4 : AQ_EASE_MS;
+            g_extra_ms = g_extra_ms > ease ? g_extra_ms - ease : 0;
             aq_logline(s, "link calm; delay eased to", AQ_TARGET_MS + g_extra_ms);
         }
         g_calm_at = now;
@@ -172,7 +229,11 @@ static void aq_render(AqStream *s, long *mix, DWORD n)
     s->was_call = call;
     s->last_tgt = tgt;
     if (!s->playing) {
-        if (s->level < tgt || s->level < 2) {
+        DWORD took = now - s->refill_at;
+        BOOL late = s->refill_at && s->level / ms > took + took / 2 + AQ_PKT_MS;
+        /* an utterance shorter than the delay plays once its data stops */
+        BOOL tail = utter && s->level >= 2 && now - s->last_data >= AQ_TAIL_MS;
+        if ((s->level < tgt || s->level < 2) && !tail) {
             aq_quiet(s, mix, n);
             return;
         }
@@ -181,40 +242,43 @@ static void aq_render(AqStream *s, long *mix, DWORD n)
         s->frac = 0;
         s->xfn = s->xfi = 0;
         s->start_at = now;
-        if (s->resume && s->start_at - s->dry_at < AQ_HICCUP_MS) {
-            g_dip_ms = 0;
-            if (g_extra_ms < AQ_EXTRA_MAX_MS) {
-                /* gap longer than the delay: grow the target */
-                DWORD add = AQ_EXTRA_MAX_MS - g_extra_ms < AQ_STEP_MS ? AQ_EXTRA_MAX_MS - g_extra_ms : AQ_STEP_MS;
-                g_extra_ms += add;
-                g_calm_at = s->start_at;
-                g_dip_ms = 0xFFFFFFFF;
-                tgt += add * ms;
-                s->last_tgt = tgt;
-                aq_logline(s, "gap longer than the delay; delay now",
-                           (call ? AQ_TARGET_CALL_MS : AQ_TARGET_MS) + g_extra_ms);
+        /* A stall: data came back soon, or late. A longer pause with fresh
+           audio after it is new audio. */
+        if (s->resume && !utter && s->gap <= AQ_STALL_MS &&
+            (late || (s->refill_at && s->refill_at - s->dry_at < AQ_HICCUP_MS))) {
+            DWORD keep = aq_stalled(s, call, late, now);
+            tgt = s->last_tgt;
+            if (s->level > keep + 2 * AQ_DEAD_MS * ms) {
+                k = s->level - keep;
+                aq_advance(s, k);
+                s->st_drops++;
+                s->st_drop_ms += k / ms;
+                aq_logline(s, "back; late audio skipped:", k / ms);
             }
-        }
-        if (s->resume && s->start_at - s->dry_at < AQ_HICCUP_MS && s->level > tgt + 2 * AQ_DEAD_MS * ms) {
-            /* burst after a hiccup: drop everything beyond the target now. A
-               longer pause isn't a hiccup, it's new audio (e.g. a prompt). */
-            k = s->level - tgt;
-            aq_advance(s, k);
-            s->st_drops++;
-            s->st_drop_ms += k / ms;
-            aq_logline(s, "back; late audio skipped:", k / ms);
         }
         s->resume = FALSE;
         s->avg = s->level << 4;
+        s->wmin[0] = s->wmin[1] = s->level;
+        s->win_at = now;
     }
-    if (shrink || (s->level > tgt + AQ_DROP_MS * ms && now - s->start_at >= AQ_HICCUP_MS)) {
-        /* drop oldest audio down to the target, crossfading */
+    if (now - s->win_at >= AQ_WIN_MS) {
+        s->wmin[1] = s->wmin[0];
+        s->wmin[0] = s->level;
+        s->win_at = now;
+    }
+    low = s->wmin[0] < s->wmin[1] ? s->wmin[0] : s->wmin[1];
+    if (shrink || (low > tgt + AQ_DROP_MS * ms && now - s->start_at >= AQ_HICCUP_MS)) {
+        /* A call started, or audio piled up that no arrival gap has needed
+           for a while: drop the oldest down to the target, crossfading.
+           Judged by the low points, not the level right after a burst. */
         s->xrd = s->rd;
         s->xfrac = s->frac;
         s->xfn = AQ_XF;
         s->xfi = 0;
-        k = s->level - tgt;
+        k = shrink ? s->level - tgt : low - tgt;
         aq_advance(s, k);
+        s->wmin[0] = s->wmin[0] > k ? s->wmin[0] - k : 0;
+        s->wmin[1] = s->wmin[1] > k ? s->wmin[1] - k : 0;
         s->avg = s->level << 4;
         s->st_drops++;
         s->st_drop_ms += k / ms;
@@ -267,10 +331,15 @@ static void aq_render(AqStream *s, long *mix, DWORD n)
         s->playing = FALSE;
         s->resume = TRUE;
         s->dry_at = now;
+        s->gap = s->refill_at = 0;
         aq_quiet(s, mix + i * 2, n - i);
-        s->st_under++;
-        aq_logline(s, "ran dry; rebuffering", tgt / ms);
+        if (!utter) {
+            s->st_under++;
+            aq_logline(s, "ran dry; rebuffering", tgt / ms);
+        }
     }
+    if (s->level < s->wmin[0])
+        s->wmin[0] = s->level;
     if (s->level < s->st_lmin)
         s->st_lmin = s->level;
     if (s->level > s->st_lmax)
@@ -286,16 +355,46 @@ static BOOL aq_idle(const AqStream *s)
            GetTickCount() - s->last_data > AQ_IDLE_MS;
 }
 
+/* Audio that arrives while SYNC isn't playing the device would play late once
+   it does (run s2h_try8: 2-3 s of it on every return to AutoKit, then skipped). */
+static void aq_stuck(int n)
+{
+    int k;
+    if (!g_out.stuck)
+        akb_say("audio: SYNC stopped playing the output; phone audio dropped until it plays again");
+    g_out.stuck = TRUE;
+    for (k = 0; k < n; k++) {
+        AqStream *s = g_st[k];
+        EnterCriticalSection(&s->cs);
+        aq_advance(s, s->level);
+        s->playing = s->resume = FALSE;
+        s->fo = 0;
+        LeaveCriticalSection(&s->cs);
+    }
+}
+
 /* Returns how many device buffers are still queued (0 = device is idle). */
 static int aq_feed(void)
 {
-    int i, j, k, n = g_nst, played = 0, queued = 0;
+    int i, j, k, n = g_nst, played = 0, queued = 0, unused = 0;
+    DWORD now = GetTickCount();
 
-    for (i = 0; i < AQ_NBUF; i++)
-        if (g_out.queued[i] && (g_out.hdr[i].dwFlags & WHDR_DONE))
+    for (i = 0; i < AQ_NBUF; i++) {
+        if (!g_out.queued[i])
+            unused++;
+        else if (g_out.hdr[i].dwFlags & WHDR_DONE)
             played++;
+    }
     if (played == AQ_NBUF)
         g_out.st_dry++; /* device drained before we refilled; we were late */
+    if (played || unused) {
+        if (g_out.stuck)
+            akb_say("audio: SYNC playing the output again after %lu ms", now - g_out.moved_at);
+        g_out.stuck = FALSE;
+        g_out.moved_at = now;
+    } else if (now - g_out.moved_at >= AQ_STUCK_MS) {
+        aq_stuck(n);
+    }
     for (i = 0; i < AQ_NBUF; i++) {
         WAVEHDR *h = &g_out.hdr[g_out.next];
         short *o = (short *)h->lpData;
@@ -396,6 +495,7 @@ static BOOL aq_out_open(UINT dev)
         if (o_prepare(h, &g_out.hdr[i], sizeof(WAVEHDR)) != MMSYSERR_NOERROR)
             break;
     }
+    g_out.moved_at = GetTickCount();
     g_out.h = h; /* before the feeder runs */
     if (i < AQ_NBUF || !(th = CreateThread(NULL, 0, aq_feeder, NULL, CREATE_SUSPENDED, NULL))) {
         akb_say("audio: output setup failed");
@@ -416,8 +516,9 @@ static BOOL aq_out_open(UINT dev)
     return TRUE;
 }
 
-/* 16-bit PCM, 1-2 channels, 8-48 kHz. boost_q8 is a Q8 output gain. */
-void *aq_open_device(UINT dev, const WAVEFORMATEX *f, const char *name, int boost_q8)
+/* 16-bit PCM, 1-2 channels, 8-48 kHz. boost_q8 is a Q8 output gain; prompt:
+   the stream comes in utterances. */
+void *aq_open_device(UINT dev, const WAVEFORMATEX *f, const char *name, int boost_q8, BOOL prompt)
 {
     AqStream *s;
 
@@ -432,6 +533,7 @@ void *aq_open_device(UINT dev, const WAVEFORMATEX *f, const char *name, int boos
     s->cap = s->rate * AQ_RING_MS / 1000;
     s->gain = s->gain_target = AQ_UNITY;
     s->boost = boost_q8 > 0 ? boost_q8 : 256;
+    s->prompt = prompt;
     s->st_lmin = 0xFFFFFFFF;
     s->st_t0 = GetTickCount();
     if (!(s->ring = malloc(s->cap * s->bpf))) {
@@ -450,14 +552,24 @@ void *aq_open_device(UINT dev, const WAVEFORMATEX *f, const char *name, int boos
 /* Caller holds cs. */
 static void aq_put(AqStream *s, const BYTE *src, DWORD n)
 {
-    DWORD room, first, i, c, w0;
+    DWORD room, first, i, c, w0, now = GetTickCount(), gap = now - s->last_data;
 
     if (n > s->cap) {
         src += (n - s->cap) * s->bpf;
         n = s->cap;
     }
-    if (s->playing && GetTickCount() - s->last_data > 100 && s->level * 1000 / s->rate < g_dip_ms)
-        g_dip_ms = s->level * 1000 / s->rate;
+    if (gap > AQ_GAP_MS && s->last_data && (s->playing || !s->prompt)) {
+        if (gap > s->st_gap)
+            s->st_gap = gap;
+        if (s->playing && !s->prompt && s->level * 1000 / s->rate < g_dip_ms)
+            g_dip_ms = s->level * 1000 / s->rate;
+    }
+    if (s->resume && !s->playing) {
+        if (!s->refill_at)
+            s->refill_at = now;
+        if (gap > s->gap)
+            s->gap = gap;
+    }
     room = s->cap - s->level;
     if (n > room)
         aq_advance(s, n - room); /* shouldn't happen at the delays we keep */
@@ -468,7 +580,7 @@ static void aq_put(AqStream *s, const BYTE *src, DWORD n)
     s->wr = (s->wr + n) % s->cap;
     s->level += n;
     s->st_in += n;
-    s->last_data = GetTickCount();
+    s->last_data = now;
     if (s->gain == AQ_UNITY && s->gain_target == AQ_UNITY)
         return;
     {
@@ -518,7 +630,7 @@ void aq_push(void *p, const BYTE *data, DWORD n, BOOL duck)
 void aq_report(void *p)
 {
     AqStream *s = p;
-    DWORD el, ms, in, out, under, drops, drop_ms, lmin, lmax, lavg;
+    DWORD el, ms, in, out, under, drops, drop_ms, lmin, lmax, lavg, gap;
     long adj;
 
     EnterCriticalSection(&s->cs);
@@ -529,12 +641,13 @@ void aq_report(void *p)
     under = s->st_under;
     drops = s->st_drops;
     drop_ms = s->st_drop_ms;
+    gap = s->st_gap;
     lmin = s->st_lmin == 0xFFFFFFFF ? 0 : s->st_lmin / ms;
     lmax = s->st_lmax / ms;
     lavg = s->st_ln ? s->st_lsum / s->st_ln : 0;
     adj = s->st_ln ? s->st_adj_sum / (long)s->st_ln : 0;
     s->st_t0 = GetTickCount();
-    s->st_in = s->st_out = s->st_under = s->st_drops = s->st_drop_ms = 0;
+    s->st_in = s->st_out = s->st_under = s->st_drops = s->st_drop_ms = s->st_gap = 0;
     s->st_lmin = 0xFFFFFFFF;
     s->st_lmax = s->st_lsum = s->st_ln = 0;
     s->st_adj_sum = 0;
@@ -542,11 +655,11 @@ void aq_report(void *p)
     if (!in || !el)
         return;
     adj = adj * 10000 / 65536;
-    akb_say("audio (%s): last %lu s: in %lu Hz, out %lu Hz, buffered %lu..%lu ms (avg %lu, delay now %lu), ran dry %lu x, "
-            "skipped %lu x (%lu ms), speed %s%ld.%02ld%%",
+    akb_say("audio (%s): last %lu s: in %lu Hz, out %lu Hz, buffered %lu..%lu ms (avg %lu, delay now %lu), "
+            "longest gap %lu ms, ran dry %lu x, skipped %lu x (%lu ms), speed %s%ld.%02ld%%",
             s->name, el / 1000, (DWORD)((unsigned __int64)in * 1000 / el), (DWORD)((unsigned __int64)out * 1000 / el),
-            lmin, lmax, lavg, s->last_tgt / ms, under, drops, drop_ms, adj < 0 ? "-" : "+", (adj < 0 ? -adj : adj) / 100,
-            (adj < 0 ? -adj : adj) % 100);
+            lmin, lmax, lavg, s->last_tgt / ms, gap, under, drops, drop_ms, adj < 0 ? "-" : "+",
+            (adj < 0 ? -adj : adj) / 100, (adj < 0 ? -adj : adj) % 100);
 }
 
 void aq_report_out(void)

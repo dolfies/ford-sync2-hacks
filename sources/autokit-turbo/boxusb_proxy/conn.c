@@ -25,13 +25,17 @@
  * fire type 206 blindly; 25 s later still no session, replay Open + 1002.
  * Then give up.
  *
- * Audio focus: when AutoKit leaves the screen, SYNC's audio route is handed
- * back (RAC_ReleaseRoutingAndDefaultAlloc, so the previous source returns) and
- * phone media is paused; when AutoKit comes back, the route is taken again
- * and media resumes if we paused it. A phone call is heard wherever SYNC is:
- * its audio takes the route even with AutoKit in the background (like a
- * Bluetooth call over the radio), leaving AutoKit mid-call keeps it, and once
- * the call is over the route goes back to SYNC unless AutoKit is on screen.
+ * Audio focus: AutoKit on screen holds SYNC's audio route, like picking a
+ * source, whether or not a phone is connected yet. When AutoKit leaves the
+ * screen the route is handed back (RAC_ReleaseRoutingAndDefaultAlloc, so the
+ * previous source returns) and phone media is paused; when AutoKit comes back,
+ * the route is taken again and media resumes if we paused it. A phone call is
+ * heard wherever SYNC is: its audio takes the route even with AutoKit in the
+ * background (like a Bluetooth call over the radio), leaving AutoKit mid-call
+ * keeps it, and once the call is over the route goes back to SYNC unless
+ * AutoKit is on screen. Focus and power run from AutoKit's start (akboost
+ * calls akb_focus_start), the connection part once AutoKit finds the dongle
+ * (host_init).
  *
  * Power: the route is also handed back when SYNC powers down (see power_thread).
  *
@@ -51,15 +55,18 @@ void akb_send_raw(const BYTE *msg, DWORD len);
 BOOL akb_app_file(const WCHAR *name, WCHAR *path);
 void akb_media_route(void);
 BOOL akb_media_release(void);
-BOOL akb_media_seen(void);
 BOOL akb_media_held(void);
 DWORD akb_last_pcm(void);
 DWORD akb_call_state(void);
+void akb_call_reset(void);
 
-static BOOL g_started, g_autoconn, g_focus, g_paused, g_power_exit;
+static volatile BOOL g_started, g_autoconn;
+static BOOL g_focus, g_paused, g_power_exit;
+static volatile LONG g_init;
 static volatile BOOL g_power_down; /* SYNC going to sleep: don't take the route */
+static BOOL g_held_screen;         /* AutoKit was in front when the power-down came */
+static volatile BOOL g_closing;    /* held Eject: AutoKit is about to be terminated */
 static volatile DWORD g_resnap_at; /* when to re-read SYNC's saved source after a hand-back */
-static volatile BOOL g_route_since_snap; /* we took the route after the snapshot was taken */
 static volatile DWORD g_rev_grace; /* reverse just ended: AutoKit still counts as in front until then */
 static CRITICAL_SECTION g_cs;
 static char g_mac[18];
@@ -146,6 +153,7 @@ void conn_session_end(const char *why)
     if (!g_started || !g_nosess_ev || WaitForSingleObject(g_nosess_ev, 0) == WAIT_OBJECT_0)
         return;
     SetEvent(g_nosess_ev);
+    akb_call_reset(); /* a mid-call disconnect sends no PHONECALL_STOP */
     g_end_release = TRUE;
     _snprintf(msg, sizeof(msg) - 1, "session: ended (%s) -> video hidden", why);
     msg[sizeof(msg) - 1] = 0;
@@ -250,7 +258,7 @@ BOOL conn_block_connect(void)
 /* Whether a newly started phone audio stream may take SYNC's audio route. */
 BOOL conn_route_allowed(void)
 {
-    if (g_power_down)
+    if (g_power_down || g_closing)
         return FALSE;
     return !g_started || !g_focus || autokit_front() || reverse_flag() || g_rev_grace || akb_call_state();
 }
@@ -348,11 +356,8 @@ static void connect_tick(DWORD now, BOOL front, BOOL was_front)
         say(msg, v);
 }
 
-/* While AutoKit is on screen: take the route when a phone session starts
-   (run 10: a phone that connected while AutoKit was open sent only
-   MEDIA_STOP, so the media-start request never came and the radio kept
-   playing) and when phone audio starts flowing without an output-start
-   message. media_route() is a no-op while the route is held. */
+/* On screen without the route (refused when AutoKit came to the front): try
+   again when a phone session starts or phone audio starts flowing. */
 static void route_tick(BOOL front)
 {
     static BOOL pcm_was;
@@ -390,8 +395,6 @@ static void focus_tick(BOOL front, BOOL was_front)
 {
     if (front == was_front)
         return;
-    if (front)
-        g_route_since_snap = TRUE;
     if (!front) {
         DWORD pcm = akb_last_pcm();
         BOOL playing = pcm && GetTickCount() - pcm < 2000;
@@ -410,10 +413,7 @@ static void focus_tick(BOOL front, BOOL was_front)
             say("focus: phone media paused", 202);
         }
     } else if (!g_power_down) {
-        /* Like picking a source: AutoKit on screen with a phone connected
-           owns the audio, whether or not media has played yet. */
-        if (akb_media_seen() || g_session)
-            akb_media_route();
+        akb_media_route();
         if (g_paused) {
             g_paused = FALSE;
             akb_send_command(201); /* play */
@@ -426,7 +426,7 @@ static void focus_tick(BOOL front, BOOL was_front)
    RAC saves the active source on power-down and restores it at the next
    start (RAC.SourceLast.0 etc. in DataManager), so if the car is switched off
    while AutoKit holds the WIFI route, SYNC comes back on the (silent) phone
-   source instead of the radio. SyncAppsRunner hides its app on EVM 31000
+   source instead of the radio. AppRunner hides its app on EVM 31000
    (power mode) with u32 payload[1] = 4, 6 or 9; we release the route then,
    and also on a CE power transition to suspend/off. After power comes back
    the route is only taken again once phone audio plays with AutoKit in
@@ -450,8 +450,10 @@ BOOL WINAPI ReadMsgQueue(HANDLE, LPVOID, DWORD, LPDWORD, DWORD, DWORD *);
 /* RAC's saved "last source" (DataManager, what SYNC restores at the next
    start). It is written while our WIFI route is still active - the power
    mode broadcast reaches RAC and us at the same time - so releasing the route
-   isn't enough: the values from before AutoKit took the audio are
-   snapshotted and written back after power-down if RAC changed them. */
+   isn't enough: the values from just before AutoKit takes the audio are
+   snapshotted and written back after power-down, only if RAC saved our route.
+   Anything else is a source the user picked (AM/FM band is a Media.dll key of
+   its own, RAC.LastAMFMBand, never touched here). */
 typedef BOOL (*t_DPGetDW)(LPCWSTR, DWORD *);
 typedef BOOL (*t_DPSetDW)(LPCWSTR, DWORD);
 static const WCHAR *const g_rac_keys[4] = { L"RAC.SourceLast.0", L"RAC.PriorityLast.0", L"RAC.LastAuxSource.0",
@@ -514,43 +516,43 @@ static void rac_snapshot(const char *when)
         g_snap_ok[i] = ok[i];
     }
     g_snap_valid = TRUE;
-    g_route_since_snap = FALSE;
     _snprintf(m, sizeof(m), "power: SYNC's saved source %s: source %lx priority %lx aux %lx valid %lx", when,
               g_snap_ok[0] ? g_snap[0] : 0xFFFFFFFF, g_snap_ok[1] ? g_snap[1] : 0xFFFFFFFF,
               g_snap_ok[2] ? g_snap[2] : 0xFFFFFFFF, g_snap_ok[3] ? g_snap[3] : 0xFFFFFFFF);
     say(m, 1);
 }
 
-/* Whether RAC's saved source differs from the snapshot (and should be put back). */
-static BOOL rac_changed(DWORD *cur)
+/* boxusb_proxy.c, right before requesting the route */
+void conn_before_route(void)
 {
-    DWORD aux = 0;
-    if (!g_snap_valid || !g_dpget(g_rac_keys[0], cur))
-        return FALSE;
-    if (*cur != g_snap[0])
-        return TRUE;
-    /* same source class, but our WIFI aux source */
-    return g_dpget(g_rac_keys[2], &aux) && aux == RAC_AUX_WIFI && (!g_snap_ok[2] || g_snap[2] != aux);
+    if (g_started)
+        rac_snapshot("before AutoKit takes the audio");
 }
 
-/* After power-down: for up to 60 s (or until power comes back), put the
-   snapshot back whenever RAC has saved something else. */
+/* If RAC saved our route as the last source, put the snapshot back; TRUE if written */
+static BOOL rac_put_back(const char *why)
+{
+    char m[120];
+    DWORD aux = 0;
+    int i;
+    if (!g_snap_valid || !dm_load() || !g_dpget(g_rac_keys[2], &aux) || aux != RAC_AUX_WIFI)
+        return FALSE;
+    for (i = 0; i < 4; i++)
+        if (g_snap_ok[i])
+            g_dpset(g_rac_keys[i], g_snap[i]);
+    RegFlushKey(HKEY_LOCAL_MACHINE);
+    _snprintf(m, sizeof(m), "power: SYNC saved our route as its source; put back %lx (%s)", g_snap[0], why);
+    say(m, (int)g_snap[0]);
+    return TRUE;
+}
+
+/* After power-down: for up to 60 s (or until power comes back) */
 static DWORD WINAPI rac_restore_thread(LPVOID arg)
 {
-    DWORD start = GetTickCount(), cur;
-    int i, writes = 0;
+    DWORD start = GetTickCount();
     (void)arg;
     while (g_power_down && GetTickCount() - start < 60000) {
-        if (rac_changed(&cur)) {
-            char m[120];
-            for (i = 0; i < 4; i++)
-                if (g_snap_ok[i])
-                    g_dpset(g_rac_keys[i], g_snap[i]);
-            RegFlushKey(HKEY_LOCAL_MACHINE);
-            _snprintf(m, sizeof(m), "power: SYNC saved source %lx; put back %lx (the source before AutoKit)", cur,
-                      g_snap[0]);
-            say(m, ++writes);
-        }
+        rac_put_back("power-down");
         Sleep(200);
     }
     return 0;
@@ -567,9 +569,8 @@ static void signal_named(const WCHAR *name)
 
 /* Leave the screen to Ford like an Eject exit, so its shutdown animation and
    the next start-up work: video lets go of overlay/VPU (AKTurbo/VideoPause),
-   AutoKit's window is hidden (akstart then exits and SyncAppsRunner restores
-   its state), and Ford's HMI is shown the way SyncAppsRunner's sub_1244c does
-   (it can't itself: its child akstart has no window). */
+   AutoKit's window is hidden (akstart then exits and AppRunner restores
+   its state), and Ford's HMI is shown the way AppRunner does. */
 static void show_ford_ui(void)
 {
     HWND desk = FindWindowW(L"DESKTOP", NULL);
@@ -602,7 +603,10 @@ static DWORD WINAPI ford_show_thread(LPVOID arg)
     return 0;
 }
 
-static void leave_screen_to_ford(void)
+/* With show FALSE (Ford already in front) Ford's screen is left alone: its
+   farewell movie is already up, and SHOW_UI would put the paused HMI back
+   over it (s2h_try6: SHOW_UI 1.1 s into the movie, screen black) */
+static void leave_screen_to_ford(BOOL show)
 {
     HWND ak = FindWindowW(L"AutoPlay", NULL);
     HANDLE pause = CreateEventW(NULL, TRUE, FALSE, L"AKTurbo/VideoPause"), h;
@@ -612,6 +616,8 @@ static void leave_screen_to_ford(void)
     }
     if (ak && IsWindowVisible(ak))
         ShowWindow(ak, SW_HIDE);
+    if (!show)
+        return;
     show_ford_ui();
     if ((h = CreateThread(NULL, 0, ford_show_thread, NULL, 0, NULL)) != NULL) {
         SetThreadPriority(h, THREAD_PRIORITY_HIGHEST);
@@ -638,19 +644,12 @@ static BOOL reverse_active(void)
 #define POWER_EXIT_MS 3000
 static DWORD WINAPI power_exit_thread(LPVOID arg)
 {
-    DWORD cur;
-    int i;
     (void)arg;
     Sleep(POWER_EXIT_MS);
-    /* last check of RAC's saved source before we're gone */
-    if (g_dpget && rac_changed(&cur)) {
-        for (i = 0; i < 4; i++)
-            if (g_snap_ok[i])
-                g_dpset(g_rac_keys[i], g_snap[i]);
-        say("power: put SYNC's saved source back once more before exiting", (int)g_snap[0]);
-    }
+    rac_put_back("before exiting");
     say("power: AutoKit exits for the power-down", 0);
-    show_ford_ui();
+    if (g_held_screen)
+        show_ford_ui();
     Sleep(300); /* let the line reach the log */
     TerminateProcess(GetCurrentProcess(), 0);
     return 0;
@@ -664,6 +663,7 @@ static void power_down(const char *why)
     if (g_power_down)
         return;
     g_power_down = TRUE;
+    g_held_screen = autokit_front();
     g_paused = FALSE; /* no automatic resume after power comes back */
     released = akb_media_release();
     say(why, released);
@@ -678,12 +678,11 @@ static void power_down(const char *why)
         if (ford)
             ford();
     }
-    leave_screen_to_ford();
-    say("power: AutoKit left the screen to Ford (Ford settings restored, video released, window hidden, Ford UI shown)", 0);
-    /* Only if our route was what SYNC would save: otherwise a source picked in
-       Ford's UI after leaving AutoKit must stay. */
-    if (g_snap_valid && (released || g_route_since_snap) &&
-        (h = CreateThread(NULL, 0, rac_restore_thread, NULL, 0, NULL)) != NULL)
+    leave_screen_to_ford(g_held_screen);
+    say(g_held_screen ? "power: AutoKit left the screen to Ford (Ford settings restored, video released, window hidden, Ford UI shown)"
+                      : "power: AutoKit in the background; Ford settings restored, video released, Ford's screen left alone",
+        0);
+    if (g_snap_valid && (h = CreateThread(NULL, 0, rac_restore_thread, NULL, 0, NULL)) != NULL)
         CloseHandle(h);
     if (g_power_exit && (h = CreateThread(NULL, 0, power_exit_thread, NULL, 0, NULL)) != NULL) {
         SetThreadPriority(h, THREAD_PRIORITY_HIGHEST);
@@ -773,6 +772,41 @@ static DWORD WINAPI power_thread(LPVOID arg)
     return 0;
 }
 
+/* With AutoKit hidden for VF_RELEASE_MS during a session, tell the dongle to
+   release video focus (Command 501, as the official app does) so the phone
+   stops streaming ~30 fps that AutoKit only drops - read at priority 249,
+   above Ford's UI thread. Back in front: request it again (500) and a
+   keyframe (12). Unconfirmed on the CCPA: see the videofocus: log lines */
+#define VF_RELEASE_MS 5000
+static BOOL g_vf_released;
+static DWORD g_vf_bg_since;
+
+static void video_focus_tick(DWORD now, BOOL front)
+{
+    if (!g_session) {
+        g_vf_released = FALSE; /* phone gone: nothing to give back */
+        g_vf_bg_since = 0;
+        return;
+    }
+    if (front) {
+        g_vf_bg_since = 0;
+        if (g_vf_released) {
+            g_vf_released = FALSE;
+            akb_send_command(500);
+            akb_send_command(12);
+            say("videofocus: AutoKit in front; video focus requested (500) + keyframe", 0);
+        }
+        return;
+    }
+    if (!g_vf_bg_since)
+        g_vf_bg_since = now | 1;
+    else if (!g_vf_released && now - g_vf_bg_since >= VF_RELEASE_MS) {
+        g_vf_released = TRUE;
+        akb_send_command(501);
+        say("videofocus: AutoKit hidden; video focus released (501)", 0);
+    }
+}
+
 #define REV_GRACE_MS 6000
 static DWORD WINAPI conn_thread(LPVOID arg)
 {
@@ -782,6 +816,8 @@ static DWORD WINAPI conn_thread(LPVOID arg)
         DWORD now;
         BOOL front;
         Sleep(250);
+        if (g_closing)
+            continue;
         now = GetTickCount();
         front = autokit_front();
         if (reverse_flag()) {
@@ -797,8 +833,6 @@ static DWORD WINAPI conn_thread(LPVOID arg)
             else
                 front = TRUE;
         }
-        if (akb_media_held())
-            g_route_since_snap = TRUE;
         if (g_autoconn)
             connect_tick(now, front, was_front);
         if (g_focus)
@@ -807,12 +841,11 @@ static DWORD WINAPI conn_thread(LPVOID arg)
             route_tick(front);
         if (g_focus)
             call_tick(front);
+        video_focus_tick(now, front);
         if (g_end_release) {
-            /* No phone: holding the WIFI route only silences SYNC's own
-               source. A new session while AutoKit is on screen takes it again
-               (route_tick). */
+            /* a call's route held with AutoKit in the background */
             g_end_release = FALSE;
-            if (g_focus && akb_media_held() && akb_media_release())
+            if (g_focus && !front && akb_media_held() && akb_media_release())
                 say("session: ended; audio route handed back to SYNC", 0);
         }
         if (g_resnap_at && (int)(now - g_resnap_at) >= 0) {
@@ -825,26 +858,62 @@ static DWORD WINAPI conn_thread(LPVOID arg)
     return 0;
 }
 
-void conn_start(void)
+/* Focus and power; from akboost at AutoKit's start, or host_init, whichever is first */
+void conn_focus_start(void)
 {
     WCHAR path[MAX_PATH];
     HANDLE h;
-    if (g_started)
+    if (InterlockedExchange(&g_init, 1)) {
+        while (!g_started)
+            Sleep(5);
         return;
-    g_autoconn = !akb_app_file(L"noautoconn", path);
+    }
     g_focus = !akb_app_file(L"nofocus", path);
     g_power_exit = !akb_app_file(L"nopowerexit", path);
     InitializeCriticalSection(&g_cs);
     g_nosess_ev = CreateEventW(NULL, TRUE, FALSE, L"AKTurbo/NoSession");
     g_started = TRUE;
-    g_conn_t0 = GetTickCount() | 1;
-    rac_snapshot("at AutoKit start"); /* before AutoKit takes the audio */
+    rac_snapshot("at AutoKit start");
     if ((h = CreateThread(NULL, 0, conn_thread, NULL, 0, NULL)) != NULL)
         CloseHandle(h);
     if (!akb_app_file(L"nopower", path) && (h = CreateThread(NULL, 0, power_thread, NULL, 0, NULL)) != NULL) {
         SetThreadPriority(h, THREAD_PRIORITY_HIGHEST);
         CloseHandle(h);
     }
+}
+
+void conn_start(void)
+{
+    WCHAR path[MAX_PATH];
+    conn_focus_start();
+    if (g_conn_t0)
+        return;
+    g_conn_t0 = GetTickCount() | 1;
+    g_autoconn = !akb_app_file(L"noautoconn", path);
+}
+
+/* akboost's held Eject, step 1: everything back to Ford; akboost terminates
+   AutoKit once the key is up (until then the grab keeps Eject from Ford). */
+__declspec(dllexport) void akb_close_begin(void)
+{
+    DWORD pcm = akb_last_pcm();
+    g_closing = TRUE;
+    if (pcm && GetTickCount() - pcm < 2000 && g_connected) {
+        akb_send_command(202);
+        say("close: phone media paused", 202);
+    }
+    if (akb_media_release())
+        say("close: audio route handed back to SYNC", 0);
+    signal_named(L"AKTurbo/AkstartQuit");
+    leave_screen_to_ford(TRUE);
+    say("close: AutoKit closing (Eject held); video released, window hidden, Ford UI shown", 0);
+}
+
+/* Step 2, just before TerminateProcess: RAC may have saved our route by now */
+__declspec(dllexport) void akb_close_end(void)
+{
+    rac_put_back("AutoKit closed");
+    show_ford_ui();
 }
 
 /* For akboost's header clock: TRUE from the moment a phone links (BT

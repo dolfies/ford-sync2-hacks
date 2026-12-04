@@ -6,7 +6,9 @@
 
 #define CLK_W 120
 #define CLK_H 64
-#define WM_CLKCHECK (WM_USER + 1)
+#define PARK (-4000)
+#define POLL_MS 100 /* waiting for AutoKit to come to the front */
+#define RAISE_MS 500
 
 void akb_say(const char *fmt, ...);
 BOOL akb_reverse(void);
@@ -14,6 +16,7 @@ BOOL akb_reverse(void);
 static HWND g_clk;
 static BOOL g_24h, g_visible;
 static WORD g_shown_min = 0xFFFF;
+static UINT g_ms;
 static HFONT g_font;
 
 static BOOL phone_session(void)
@@ -77,11 +80,12 @@ static void check(HWND w)
     SYSTEMTIME st;
     if (want != g_visible) {
         g_visible = want;
-        if (want)
-            SetWindowPos(w, HWND_TOPMOST, GetSystemMetrics(SM_CXSCREEN) - CLK_W, 0, CLK_W, CLK_H,
-                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        else
-            ShowWindow(w, SW_HIDE);
+        SetWindowPos(w, HWND_TOPMOST, want ? GetSystemMetrics(SM_CXSCREEN) - CLK_W : PARK, want ? 0 : PARK, CLK_W,
+                     CLK_H, SWP_NOACTIVATE);
+    }
+    if (g_ms != (g_visible ? RAISE_MS : POLL_MS)) {
+        g_ms = g_visible ? RAISE_MS : POLL_MS;
+        SetTimer(w, 1, g_ms, NULL);
     }
     if (!g_visible)
         return;
@@ -125,13 +129,14 @@ static DWORD WINAPI clk_thread(LPVOID arg)
     wc.hInstance = GetModuleHandleW(NULL);
     wc.lpszClassName = L"AKHeaderClock";
     RegisterClassW(&wc);
-    g_clk = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"AKHeaderClock", L"", WS_POPUP, 0, 0, CLK_W, CLK_H,
-                            NULL, NULL, wc.hInstance, NULL);
+    g_clk = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"AKHeaderClock", L"", WS_POPUP, PARK, PARK, CLK_W,
+                            CLK_H, NULL, NULL, wc.hInstance, NULL);
     if (!g_clk) {
         akb_say("clock: window failed (%lu)", GetLastError());
         return 0;
     }
-    SetTimer(g_clk, 1, 500, NULL);
+    ShowWindow(g_clk, SW_SHOWNOACTIVATE);
+    SetTimer(g_clk, 1, g_ms = POLL_MS, NULL);
     akb_say("clock: header clock ready (%s)", g_24h ? "24 h" : "12 h");
     while (GetMessageW(&msg, NULL, 0, 0)) {
         TranslateMessage(&msg);
@@ -140,12 +145,16 @@ static DWORD WINAPI clk_thread(LPVOID arg)
     return 0;
 }
 
-/* For power-down/exit: take it off the screen */
 void akb_clock_hide(void)
 {
     if (g_clk)
-        ShowWindow(g_clk, SW_HIDE);
+        SetWindowPos(g_clk, NULL, PARK, PARK, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     g_visible = FALSE;
+}
+
+HWND akb_clock_wnd(void)
+{
+    return g_visible ? g_clk : NULL;
 }
 
 void akb_clock_start(HMODULE self)

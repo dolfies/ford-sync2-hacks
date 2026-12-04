@@ -10,7 +10,7 @@
 
 void akb_say(const char *fmt, ...);
 UINT akb_wavedev(void);
-void *aq_open_device(UINT dev, const WAVEFORMATEX *f, const char *name, int boost_q8);
+void *aq_open_device(UINT dev, const WAVEFORMATEX *f, const char *name, int boost_q8, BOOL prompt);
 void aq_push(void *s, const BYTE *data, DWORD n, BOOL duck);
 void aq_report(void *s);
 void aq_report_out(void);
@@ -127,7 +127,9 @@ __declspec(dllexport) void akb_audio_pcm(DWORD dec, DWORD at, const BYTE *pcm, D
         f.wBitsPerSample = 16;
         f.nBlockAlign = (WORD)(ch * 2);
         f.nAvgBytesPerSec = rate * ch * 2;
-        if (!(st->aq = aq_open_device(akb_wavedev(), &f, pa_name(dec, at), pa_boost(dec, at))))
+        /* only music and calls stream */
+        if (!(st->aq = aq_open_device(akb_wavedev(), &f, pa_name(dec, at), pa_boost(dec, at),
+                                      !pa_is_media(dec, at) && dec != 3)))
             st->retry_at = GetTickCount() + PA_RETRY_MS;
     }
     if (st && st->aq) {

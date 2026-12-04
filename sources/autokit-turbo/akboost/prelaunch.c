@@ -7,12 +7,15 @@
 
 #define BG_EVENT L"AKTurbo/Background"
 #define ORD_SHOWWINDOW 266
+#define SHOW_GRACE_MS 400
 
 typedef BOOL (*t_show)(HWND, int);
 
 void akb_say(const char *fmt, ...);
+DWORD WINAPI GetEventData(HANDLE);
 
 static HANDLE g_bg_ev;
+static DWORD g_bg_info; /* akpre's launch() event data */
 static t_show g_real_show, g_next_show;
 static volatile BOOL g_busy, g_dances_logged;
 static volatile LONG g_dances;
@@ -208,6 +211,11 @@ static DWORD WINAPI prelaunch_thread(LPVOID arg)
         if (!logged && GetTickCount() - t0 > 3500) { /* debug output is lost before ~3 s */
             akb_say("prelaunch: started in the background (ShowWindow chained: exe %d, Uigeardll2 %d slots)", n_exe,
                     n_ui);
+            if (g_bg_info & 0x80000000u) {
+                static const char *const src[] = {"?", "EVM 31000", "DataManager", "none, assumed"};
+                akb_say("prelaunch: akpre launch %lu, %lu ms after SYNC entered Infotainment (mode from %s)",
+                        (g_bg_info >> 20) & 15, g_bg_info & 0xFFFFF, src[(g_bg_info >> 24) & 3]);
+            }
             logged = TRUE;
         }
         if (background()) {
@@ -232,11 +240,12 @@ static DWORD WINAPI prelaunch_thread(LPVOID arg)
         }
         if (w && IsWindowVisible(w))
             break;
-        if (GetTickCount() - cleared_at > 2000) {
+
+        if (GetTickCount() - cleared_at > SHOW_GRACE_MS) {
             if (w) {
                 ShowWindow(w, SW_SHOW);
                 SetForegroundWindow((HWND)((DWORD)w | 1));
-                akb_say("prelaunch: AutoKit didn't show itself; shown explicitly");
+                akb_say("prelaunch: AutoKit didn't show itself within %d ms; shown explicitly", SHOW_GRACE_MS);
             }
             break;
         }
@@ -255,6 +264,7 @@ void akb_prelaunch_start(void)
         /* normal start: nothing to do; the handle stays open so a later akstart/akpre see the same event */
         return;
     }
+    g_bg_info = GetEventData(g_bg_ev);
     g_real_show = (t_show)(void *)GetProcAddressW(GetModuleHandleW(L"coredll.dll"), L"ShowWindow");
     g_next_show = g_real_show;
     if (!g_real_show)

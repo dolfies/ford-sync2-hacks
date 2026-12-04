@@ -27,6 +27,8 @@ void akb_say(const char *fmt, ...);
 void akb_keys_start(HMODULE self);
 void akb_clock_start(HMODULE self);
 void akb_clock_hide(void);
+void akb_devices_start(HMODULE self);
+void akb_devices_hide(void);
 void akb_wavehook_start(HMODULE self);
 void akb_keys_stop(void);
 void akb_keyblock_start(HMODULE self);
@@ -279,6 +281,24 @@ static void block_animations(BOOL block)
     CloseHandle(h);
 }
 
+/* A thread snapshot */
+static void scan_cost(DWORD ms)
+{
+    static DWORD n, sum, max, t0;
+    DWORD now = GetTickCount();
+    if (!t0)
+        t0 = now;
+    n++;
+    sum += ms;
+    if (ms > max)
+        max = ms;
+    if (now - t0 >= 300000) {
+        akb_say("perf: thread scan %lu x, avg %lu.%lu ms, max %lu ms", n, sum / n, sum * 10 / n % 10, max);
+        n = sum = max = 0;
+        t0 = now;
+    }
+}
+
 static DWORD WINAPI booster(LPVOID arg)
 {
     DWORD last = GetTickCount(), last_anim = 0;
@@ -313,10 +333,15 @@ static DWORD WINAPI booster(LPVOID arg)
             breather();
             LeaveCriticalSection(&g_track_cs);
         }
-        EnterCriticalSection(&g_track_cs);
-        if (!g_stop)
-            scan(front, now - last);
-        LeaveCriticalSection(&g_track_cs);
+
+        if (front) {
+            DWORD t0 = GetTickCount();
+            EnterCriticalSection(&g_track_cs);
+            if (!g_stop)
+                scan(front, was_front ? now - last : 0);
+            LeaveCriticalSection(&g_track_cs);
+            scan_cost(GetTickCount() - t0);
+        }
         was_front = front;
         last = now;
     }
@@ -346,6 +371,7 @@ __declspec(dllexport) void akb_power_exit(void)
     g_stop = TRUE;
     akb_ford_restore("SYNC powering down");
     akb_clock_hide();
+    akb_devices_hide();
 }
 
 static void load_names(HMODULE self)
@@ -372,14 +398,32 @@ static void load_names(HMODULE self)
     }
 }
 
+/* libBoxUSB's audio focus from AutoKit's start */
+static DWORD WINAPI focus_thread(LPVOID self)
+{
+    typedef void (*t_fn)(void);
+    WCHAR path[MAX_PATH];
+    HMODULE box;
+    t_fn start;
+    Sleep(3000); /* debug strings at process start are lost */
+    if (akt_path((HMODULE)self, path, L"libBoxUSB.dll") && (box = LoadLibraryW(path)) != NULL &&
+        (start = (t_fn)(void *)GetProcAddressW(box, L"akb_focus_start")) != NULL)
+        start();
+    return 0;
+}
+
 BOOL WINAPI DllMain(HANDLE inst, DWORD reason, LPVOID reserved)
 {
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
+        HANDLE h;
         InitializeCriticalSection(&g_track_cs);
         g_track_cs_ok = TRUE;
         akb_prelaunch_start(); /* first: must hook ShowWindow before Uigear shows the window */
+        if ((h = CreateThread(NULL, 0, focus_thread, inst, 0, NULL)) != NULL)
+            CloseHandle(h);
         akb_clock_start((HMODULE)inst);
+        akb_devices_start((HMODULE)inst);
         akb_keys_start((HMODULE)inst);
         akb_wavehook_start((HMODULE)inst);
         akb_keyblock_start((HMODULE)inst);

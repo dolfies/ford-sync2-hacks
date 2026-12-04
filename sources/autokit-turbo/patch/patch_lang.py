@@ -39,6 +39,7 @@ NEW = {
     14203: 'Waiting for your phone',
     14204: 'Use a compatible Carlinkit adapter',
     14205: 'Carlinkit adapter',
+    14206: 'Adapter log to USB stick',
 }
 
 

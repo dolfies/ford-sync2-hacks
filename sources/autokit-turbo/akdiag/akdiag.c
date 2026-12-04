@@ -1095,7 +1095,13 @@ __declspec(dllexport) void akd_usb(int dir, DWORD type, DWORD len, const BYTE *p
     if (dir && type == 8 && avail >= 4 && (p[0] | p[1] << 8) == 12)
         g_st.usb_kfreq++;
     LeaveCriticalSection(&g_cs);
-    /* Everything except the steady streams is logged in full */
+    /* Everything except the steady streams is logged in full. The phone's
+       once-a-second play position only now and then */
+    if (!dir && type == 0x2A && len < 64 && avail >= 4 && p[0] == 1 && !p[1] && !p[2] && !p[3]) {
+        static DWORD pos_n;
+        if (++pos_n > 5 && pos_n % 60)
+            return;
+    }
     if (type != 6 && !(type == 7 && len > 16) && type != 0xAA && !(dir && (type == 5 || type == 0x17)) && g_usb_ctrl_logged < 2000) {
         g_usb_ctrl_logged++;
         usb_log_msg(dir, type, len, p, avail);

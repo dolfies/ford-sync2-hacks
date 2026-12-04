@@ -345,7 +345,6 @@ static DWORD WINAPI audio_report(LPVOID arg)
 {
     (void)arg;
     for (;;) {
-        LONG w;
         Sleep(30000);
         akb_audio_report();
     }

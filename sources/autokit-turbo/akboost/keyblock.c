@@ -87,6 +87,13 @@ static BOOL driver_open(void)
 
     g_akb = CreateFileW(L"AKB1:", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
     if (g_akb == INVALID_HANDLE_VALUE) {
+        /* the installer stages akbtn.dll.new while the loaded driver locks akbtn.dll */
+        if (akt_path(g_self, marker, L"akbtn.dll.new") && GetFileAttributesW(marker) != 0xFFFFFFFF &&
+            akt_path(g_self, dll, L"akbtn.dll")) {
+            SetFileAttributesW(dll, FILE_ATTRIBUTE_NORMAL);
+            DeleteFileW(dll);
+            akb_say("keyblock: staged akbtn.dll %s", MoveFileW(marker, dll) ? "installed" : "NOT installed");
+        }
         if (!akt_path(g_self, dll, L"akbtn.dll") || GetFileAttributesW(dll) == 0xFFFFFFFF) {
             akb_say("keyblock: akbtn.dll missing");
             return FALSE;

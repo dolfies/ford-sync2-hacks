@@ -174,7 +174,7 @@ static BOOL restore_autokit(void)
     return pid == GetCurrentProcessId() && !(desk && IsWindowVisible(desk));
 }
 
-/* Show Ford's HMI exactly as SyncAppsRunner's sub_1244c(show) does */
+/* Show Ford's HMI exactly as AppRunner does */
 static void show_ford_ui(void)
 {
     HWND desk = FindWindowW(L"DESKTOP", NULL);
@@ -353,12 +353,14 @@ static DWORD WINAPI rvc_thread(LPVOID arg)
     if (!q)
         akb_say("rvc: EVM subscription failed; relying on Display.RVCActive only");
     for (;;) {
-        DWORD v = 0;
+        DWORD v = 0, pid = 0, poll;
         BOOL active, early;
+        GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+        poll = g_reverse || restore_until || pid == GetCurrentProcessId() ? 50 : 200;
         if (q)
-            WaitForSingleObject(q, 50); /* wakes at once on a Desktop/MMedia message */
+            WaitForSingleObject(q, poll); /* wakes at once on a Desktop/MMedia message */
         else
-            Sleep(50);
+            Sleep(poll);
         early = read_evm(q);
         active = get(L"Display.RVCActive", (BYTE *)&v) && (v & 0xFF);
         if (!g_reverse && (active || early)) {
@@ -409,7 +411,7 @@ static DWORD WINAPI rvc_thread(LPVOID arg)
                 reverse_tick();
             }
         }
-        /* A session we reopened isn't SyncAppsRunner's */
+        /* A session we reopened isn't AppRunner's */
         if (g_own_session && !g_reverse && !restore_until) {
             static DWORD gone_since;
             if (autokit_visible() || akb_prelaunch_busy()) {

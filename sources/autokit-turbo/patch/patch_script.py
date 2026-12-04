@@ -11,8 +11,9 @@ Layout:
   versions are only there (adapter row). The stock pull-down strip of the
   closed panel is a blank transparent row.
 - The connecting page is the stock one (all black, no header).
-- Globe, Detect USB, volume, image quality, anti black screen, connection
-  mode and box mic controls stay hidden.
+- Globe, Detect USB, volume, image quality, connection mode and box mic
+  controls stay hidden. The anti-black-screen toggle is the adapter log
+  switch.
 - The USB adapter is called "Carlinkit" (the app / screens are "Car Auto").
 
 Usage: python patch_script.py <stock TerminalX11.script> <output>
@@ -27,7 +28,7 @@ STOCK_CRC = 0x695A69CB
 
 C, L = '1|4', '4'   # txtpos: centred / left, vertically centred
 IMG = '\\CarAuto\\'
-T_APP, T_SETTINGS, T_WAITING, T_UNSUPPORTED, T_ADAPTER = 14201, 14202, 14203, 14204, 14205
+T_APP, T_SETTINGS, T_WAITING, T_UNSUPPORTED, T_ADAPTER, T_ADAPTER_LOG = 14201, 14202, 14203, 14204, 14205, 14206
 STRIP = 47         # closed settings panel: the part AutoKit leaves on screen
 
 
@@ -187,10 +188,12 @@ def build():
         '[::s(CCurVolumeTxt)]hide=1;cx=0;cy=0;txt="0";[/]',
         '[::s(CBoxVolumeAddBtn)]id=x;hide=1;abmp=%J%Add.png;bmp=%J%eqslid.png;bpushup=1;desx=2000;desy=center;z=3;[/]',
     ], hidden=True)
+    # the stock anti-black-screen toggle only flips the HaveBackCarBug file,
+    # which libBoxUSB reads as the adapter log switch (boxusb_proxy/dongle.c)
     s += row('SettingWnd3', 'CLogic_Box_SettingWndLine', [
-        '[::s(CTxt)]cx=0;cy=0;langid=14103;hide=1;[/]',
-        toggle('CBackCarbugToggler', 'txt="OFF";txt="ON";', hidden=True),
-    ], hidden=True)
+        label('langid=%d;' % T_ADAPTER_LOG),
+        toggle('CBackCarbugToggler', 'txt="OFF";txt="ON";'),
+    ])
     s += row('SettingWnd6', 'CLogic_Box_SettingWndLine', [
         label('langid=14112;'),
         toggle('CChargeModeToggler', 'langid=14113;langid=14114;'),
@@ -204,7 +207,7 @@ def build():
         toggle('CBoxMicToggler', 'txt="OFF";txt="ON";'),
     ], hidden=True)
     # rest of the screen, with the footer bar
-    used = u.HDR_H + u.ACCENT_H + 2 * u.ROW_H
+    used = u.HDR_H + u.ACCENT_H + 3 * u.ROW_H
     s += row('SettingWndF', 'CLogic_Box_SettingWndLine', [
         image('ftr', 'ftr.png', 0, u.FTR_Y - used, 2),
         fill('ftrline', 0, u.FTR_Y - used, 'full', 1, u.BAR_LINE, 3),

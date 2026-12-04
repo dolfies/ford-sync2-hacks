@@ -269,18 +269,19 @@ def mockups():
     for i, t in enumerate(['CPU:MX51 MEM:197M', 'Box:2024.xx.xx', 'App:2022.02.15.5897']):
         _text(d, (W // 2, y + 4 + 19 * i), t, 16, DIM, W // 2 - 30, 'r')
     d.line([(0, y + ROW_H - 1), (W, y + ROW_H - 1)], fill=BAR_LINE)
-    y += ROW_H
-    _text(d, (30, y + 20), 'Charging mode', 22, WHITE)
-    tx = W - 30 - TOG_W
-    ty = y + (ROW_H - TOG_H) // 2
     l, m, r = toggle_slices(True)
-    seg = TOG_W // 2
-    im.paste(l, (tx, ty), l); im.paste(m.resize((seg - 12, TOG_H)), (tx + 12, ty))
     l2, m2, r2 = toggle_slices(False)
-    im.paste(m2.resize((seg - 12, TOG_H)), (tx + seg, ty)); im.paste(r2, (tx + TOG_W - 12, ty), r2)
-    _text(d, (tx, ty + 11), 'Strong', 20, WHITE, seg, 'c')
-    _text(d, (tx + seg, ty + 11), 'Weak', 20, HINT, seg, 'c')
-    d.line([(0, y + ROW_H - 1), (W, y + ROW_H - 1)], fill=BAR_LINE)
+    seg = TOG_W // 2
+    for name, left, right in (('Adapter log to USB stick', 'OFF', 'ON'), ('Charging mode', 'Strong', 'Weak')):
+        y += ROW_H
+        _text(d, (30, y + 20), name, 22, WHITE)
+        tx = W - 30 - TOG_W
+        ty = y + (ROW_H - TOG_H) // 2
+        im.paste(l, (tx, ty), l); im.paste(m.resize((seg - 12, TOG_H)), (tx + 12, ty))
+        im.paste(m2.resize((seg - 12, TOG_H)), (tx + seg, ty)); im.paste(r2, (tx + TOG_W - 12, ty), r2)
+        _text(d, (tx, ty + 11), left, 20, WHITE, seg, 'c')
+        _text(d, (tx + seg, ty + 11), right, 20, HINT, seg, 'c')
+        d.line([(0, y + ROW_H - 1), (W, y + ROW_H - 1)], fill=BAR_LINE)
     im.save(os.path.join(MOCKUPS, 'final_settings.png'))
     return sorted(f for f in os.listdir(MOCKUPS) if f.startswith('final_'))
 

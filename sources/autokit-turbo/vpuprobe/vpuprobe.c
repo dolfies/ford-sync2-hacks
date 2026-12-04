@@ -520,7 +520,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show)
     WCHAR self[MAX_PATH], path[MAX_PATH], *sl;
     DWORD v = 0, busy = 0;
     BOOL any = FALSE;
-    static const WCHAR *const autokit_test = L"\\SyncExtendedPack\\Apps\\Media\\AutoKit\\Test.h264";
+    static const WCHAR *const autokit_test = L"\\Sync2Hacks\\AutoKit\\Test.h264";
 
     (void)inst; (void)prev; (void)cmd; (void)show;
     /* One at a time: several copies fight over the VPU (and a slow start

@@ -26,6 +26,7 @@ static BOOL akv_shown;
 static DWORD akv_last_frame, akv_last_black;
 static CRITICAL_SECTION akv_cs;
 static DWORD akv_refreshes, akv_refresh_us, akv_refresh_max; /* UpdateOverlay calls and their cost */
+static DWORD akv_refresh_min = 0xFFFFFFFF; /* min ~ avg: the IPU copy itself; min << avg: vsync waits */
 
 static void akp_pause_stop(void);  /* vpu.c: VPU off, overlay kept */
 static void akp_session_end(void); /* vpu.c: VPU off, phone gone */
@@ -51,6 +52,15 @@ static BOOL akv_nosession(void)
     if (!akv_nosess_ev)
         akv_nosess_ev = CreateEventW(NULL, TRUE, FALSE, L"AKTurbo/NoSession");
     return akv_nosess_ev && WaitForSingleObject(akv_nosess_ev, 0) == WAIT_OBJECT_0;
+}
+
+/* akboost's Devices screen is open over AutoKit (akboost/devices.c) */
+static HANDLE akv_cover_ev;
+static BOOL akv_covered(void)
+{
+    if (!akv_cover_ev)
+        akv_cover_ev = CreateEventW(NULL, TRUE, FALSE, L"AKTurbo/DevicesOpen");
+    return akv_cover_ev && WaitForSingleObject(akv_cover_ev, 0) == WAIT_OBJECT_0;
 }
 
 static void akv_log(const char *fmt, ...)
@@ -104,7 +114,7 @@ static HWND akv_front(void)
 {
     HWND w = FindWindowW(L"AutoPlay", NULL);
     DWORD pid = 0;
-    if (!w || !IsWindowVisible(w))
+    if (!w || !IsWindowVisible(w) || akv_covered())
         return NULL;
     GetWindowThreadProcessId(GetForegroundWindow(), &pid);
     return pid == GetCurrentProcessId() ? w : NULL;
@@ -131,29 +141,92 @@ static void akv_black(HWND w)
     akv_last_black = GetTickCount();
 }
 
+/* Black level. ddraw_ipu's overlay CSC (DP sync flow, table CSCY2R_A0) lacks
+   the -16 luma offset: limited-range video (Android Auto, CarPlay) shows black
+   as RGB 19 and lifts every dark grey, where compression blocks then show. */
+#define AKV_IOCTL_CSC 0x80002008u
+#define AKV_CSC_RETRY_MS 2000
+typedef struct { DWORD result, conf, csc0, csc1; } AkvCsc; /* akbtn.c AkbCsc */
+static int akv_csc_on;
+static int akv_csc_off;
+static DWORD akv_csc_seen, akv_csc_retry;
+
+/* FALSE: akbtn.dll not loaded (yet), or one without the IOCTL */
+static BOOL akv_csc_io(BOOL ours, AkvCsc *c)
+{
+    HANDLE h = CreateFileW(L"AKB1:", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD in = ours, got = 0;
+    BOOL ok;
+    if (h == INVALID_HANDLE_VALUE)
+        return FALSE;
+    ok = DeviceIoControl(h, AKV_IOCTL_CSC, &in, 4, c, sizeof(*c), &got, NULL) && got >= sizeof(*c);
+    CloseHandle(h);
+    return ok;
+}
+
+/* fix: overlay just shown (or still shown: re-check); !fix: being hidden */
+static void akv_csc(BOOL fix)
+{
+    static int unavailable_logged;
+    AkvCsc c;
+    if (akv_csc_off || (!fix && !akv_csc_on) || (fix && (int)(GetTickCount() - akv_csc_retry) < 0))
+        return;
+    if (!akv_csc_seen++ && akt_has(GetModuleHandleW(L"avcodec-56.dll"), L"nocsc")) {
+        akv_log("colour: nocsc: overlay colour conversion left as the driver sets it");
+        akv_csc_off = 1;
+        return;
+    }
+    if (!akv_csc_io(fix, &c)) {
+        if (!unavailable_logged++)
+            akv_log("colour: akbtn.dll unavailable (%lu); black level not corrected yet", GetLastError());
+        akv_csc_retry = GetTickCount() + AKV_CSC_RETRY_MS;
+        return;
+    }
+    if (c.result == 1 || c.result == 2) {
+        akv_log("colour: %s; black level left alone (DP_COM_CONF_SYNC %08lx, DP_CSC_SYNC %08lx %08lx)",
+                c.result == 2 ? "display driver not the one akbtn.dll knows" : "overlay CSC offsets not Ford's",
+                c.conf, c.csc0, c.csc1);
+        akv_csc_off = 1;
+        return;
+    }
+    if (c.result == 3 && akv_csc_seen <= 200)
+        akv_log("colour: overlay black level %s (DP_COM_CONF_SYNC %08lx, DP_CSC_SYNC %08lx %08lx before)",
+                fix ? "corrected" : "back to Ford's", c.conf, c.csc0, c.csc1);
+    akv_csc_on = fix;
+}
+
 static HRESULT akv_show(void)
 {
     RECT dst = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
     DWORD fx[7] = { 28, 0, 0, 0, 0, 0, 0 };
+    HRESULT r;
     if (akv_paused() || akv_nosession())
         return E_FAIL; /* never take the overlay back while paused / without a phone */
-    return AKV_CALL(akv_surf, 27)(akv_surf, NULL, akv_primary, &dst, AKV_OVER_SHOW, fx);
+    r = AKV_CALL(akv_surf, 27)(akv_surf, NULL, akv_primary, &dst, AKV_OVER_SHOW, fx);
+    if (r >= 0 && !akv_csc_on)
+        akv_csc(TRUE);
+    return r;
 }
 
 static void akv_hide_now(void)
 {
     AKV_CALL(akv_surf, 27)(akv_surf, NULL, akv_primary, NULL, AKV_OVER_HIDE, NULL);
     akv_shown = FALSE;
+    akv_csc(FALSE);
 }
 
 static void akv_refresh(void)
 {
     DWORD t0 = akv_us(), us;
     akv_show();
+    if ((akv_refreshes & 63) == 63 && akv_csc_on)
+        akv_csc(TRUE);
     us = akv_us() - t0;
     akv_refresh_us += us;
     if (us > akv_refresh_max)
         akv_refresh_max = us;
+    if (us < akv_refresh_min)
+        akv_refresh_min = us;
     akv_refreshes++;
 }
 
@@ -198,6 +271,12 @@ static DWORD WINAPI akv_watchdog(LPVOID arg)
                 if (akv_shown)
                     akv_vis("hidden", "AutoKit window gone");
                 akv_hide_now();
+                not_front = 0;
+            } else if (akv_covered()) {
+                if (akv_shown) {
+                    akv_vis("hidden", "Devices screen open");
+                    akv_hide_now();
+                }
                 not_front = 0;
             } else if (!front) {
                 if (++not_front >= 2) {

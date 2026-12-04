@@ -3,6 +3,7 @@
  */
 #include <windows.h>
 #include "akdiag.h"
+#include "rxfilter.h"
 
 int WINAPI CeGetThreadPriority(HANDLE);
 BOOL WINAPI CeSetThreadPriority(HANDLE, int);
@@ -33,6 +34,7 @@ typedef struct {
 } Parser;
 
 static Parser g_rx, g_tx;
+static rxf_t g_rxf;
 /* Set when the dongle answers Open; host_recv then sends the audio route. */
 static volatile BOOL g_open_reply;
 static volatile BOOL g_media_start;
@@ -40,15 +42,33 @@ static volatile DWORD g_last_pcm;
 static DWORD g_hostui_tick;
 void akb_send_command(DWORD cmd);
 static CRITICAL_SECTION g_tx_cs;
+/* host_init succeeded, no host_close since. */
+static BOOL g_link;
+static void drop_queued(void);
 DWORD mic_mode_command(void);
 const void *mic_tx_filter(const void *buf, unsigned len);
 void mic_on_command(DWORD cmd);
 void mic_on_input_config(DWORD dectype);
 void conn_start(void);
+void conn_focus_start(void);
+void conn_before_route(void);
 void conn_on_msg(int dir, DWORD type, const BYTE *cap, DWORD capn, DWORD len);
+void dev_init(void);
+void dev_list_bytes(DWORD pos, const BYTE *b, DWORD n);
+void dev_on_msg(DWORD type, const BYTE *cap, DWORD capn, DWORD len);
+void dev_link_down(void);
 void conn_session_end(const char *why);
 BOOL conn_block_connect(void);
 BOOL conn_route_allowed(void);
+void dongle_watch_start(BOOL from_akboost);
+void dongle_host_up(BOOL up);
+void dongle_on_msg(int dir, DWORD type, const BYTE *cap, DWORD capn);
+void dongle_settings_bytes(DWORD pos, const BYTE *b, DWORD n);
+void dongle_file_bytes(DWORD pos, const BYTE *b, DWORD n, DWORD len);
+void dongle_open_reply(void);
+BOOL dongle_log_on(void);
+BOOL dongle_drop_log(void);
+void dongle_rxf(BOOL on);
 
 static DWORD now_us(void)
 {
@@ -60,13 +80,11 @@ static DWORD now_us(void)
 }
 
 /* App audio played through waveOut comes out of SYNC's "A/V" source
-   (0x1107, wave device 7). SyncAppsRunner routes it to the alert channel
-   (0x1202, bezel-test properties 602, priority 9500) only while its child
-   runs; that child is akstart, which exits whenever the user goes back to the
-   SYNC menu. So once phone media starts, hold a proper media route of our
-   own: A/V -> stereo (0x1201) with Ford's media USB/BT properties (row 307,
-   priority 1500), so calls and prompts interrupt it like any other source.
-   Released (handing the previous Ford source back) when AutoKit closes.
+   (0x1107, wave device 7), which nothing routes for us (the tile runner
+   only took the alert channel on a WM_USER+1 nobody sends). So hold a proper
+   media route of our own: A/V -> stereo (0x1201)
+   with Ford's media USB/BT properties (row 307, priority 1500), so calls and
+   prompts interrupt it like any other source. conn.c decides when.
    "noroute" in the app folder disables this */
 typedef DWORD (*t_rac_id)(void);
 typedef void (*t_rac_rel_id)(DWORD);
@@ -134,15 +152,13 @@ void akb_rac_release(DWORD route)
 }
 
 
-/* Request A/V -> stereo when phone media starts, and again whenever
-   AutoKit comes back on screen (conn.c releases it when AutoKit leaves) */
-static BOOL g_media_seen;
-
+/* A/V -> stereo while AutoKit is on screen or a call plays (conn.c) */
 static void media_route(void)
 {
     DWORD h;
     if (g_rac_route || !rac_load())
         return;
+    conn_before_route();
     h = g_rac_request(g_rac_client, 0x1107, 0x1201, 307);
     g_rac_route = h;
     if (g_event)
@@ -169,11 +185,6 @@ BOOL akb_media_release(void)
 BOOL akb_media_held(void)
 {
     return g_rac_route != 0;
-}
-
-BOOL akb_media_seen(void)
-{
-    return g_media_seen;
 }
 
 DWORD akb_last_pcm(void)
@@ -217,6 +228,12 @@ static void call_on_audio_ctrl(BYTE ctrl)
 __declspec(dllexport) DWORD akb_call_state(void)
 {
     return (DWORD)g_call_state;
+}
+
+void akb_call_reset(void)
+{
+    if (InterlockedExchange((LONG *)&g_call_state, 0) && g_event)
+        g_event("call: ended (phone session gone)", 0, 0);
 }
 
 static DWORD rd32(const BYTE *p)
@@ -298,6 +315,12 @@ static void feed(Parser *p, int dir, BYTE *b, DWORD n)
             }
             if (dir == 0 && p->type == 7 && p->len > 16)
                 audio_tap(p, b, take);
+            if (dir == 0 && p->type == 18) /* paired list: may be longer than CAP */
+                dev_list_bytes(p->pos, b, take);
+            if (dir == 0 && p->type == 25)
+                dongle_settings_bytes(p->pos, b, take);
+            if (dir == 0 && p->type == 153)
+                dongle_file_bytes(p->pos, b, take, p->len);
             p->pos += take;
             p->need -= take;
             b += take;
@@ -329,11 +352,43 @@ static void feed(Parser *p, int dir, BYTE *b, DWORD n)
             if (dir == 0 && p->type == 8 && p->capn >= 4 && p->cap[0] == 3 && !p->cap[1] && !p->cap[2] && !p->cap[3])
                 g_hostui_tick = GetTickCount() | 1;
             conn_on_msg(dir, p->type, p->cap, p->capn, p->len);
+            dongle_on_msg(dir, p->type, p->cap, p->capn);
+            if (dir == 0)
+                dev_on_msg(p->type, p->cap, p->capn, p->len);
             if (g_usb)
                 g_usb(dir, p->type, p->len, p->cap, p->capn);
             p->hn = 0;
         }
     }
+}
+
+/* bump the dongle's CreateThread to priority 248 to prevent starvation */
+#define REAL_HOST_RECV_RVA 0x10E4
+#define REAL_IAT_RVA 0xA000
+#define REAL_IAT_SLOTS (0xC4 / 4)
+#define REAL_THREAD_PRIO 248
+static BOOL g_real_hooked;
+
+static HANDLE WINAPI real_create_thread(LPSECURITY_ATTRIBUTES sa, DWORD stack, LPTHREAD_START_ROUTINE fn, LPVOID arg,
+                                        DWORD flags, LPDWORD tid)
+{
+    HANDLE h = CreateThread(sa, stack, fn, arg, flags, tid);
+    if (h && CeSetThreadPriority(h, REAL_THREAD_PRIO) && g_event)
+        g_event("libusb timer thread -> priority 248", REAL_THREAD_PRIO, 0);
+    return h;
+}
+
+static void hook_real_threads(HMODULE m)
+{
+    DWORD *iat = (DWORD *)((BYTE *)GetProcAddressW(m, L"host_recv") - REAL_HOST_RECV_RVA + REAL_IAT_RVA);
+    DWORD ct = (DWORD)GetProcAddressW(GetModuleHandleW(L"coredll.dll"), L"CreateThread");
+    int i;
+    for (i = 0; i < REAL_IAT_SLOTS; i++)
+        if (iat[i] == ct) {
+            iat[i] = (DWORD)real_create_thread;
+            g_real_hooked = TRUE;
+            return;
+        }
 }
 
 static BOOL load_real(void)
@@ -348,6 +403,7 @@ static BOOL load_real(void)
     wcscpy(s ? s + 1 : path, L"libBoxUSB_real.dll");
     if (!(m = LoadLibraryW(path)))
         return FALSE;
+    hook_real_threads(m);
     r_init = (t_init)(void *)GetProcAddressW(m, L"host_init");
     r_close = (t_close)(void *)GetProcAddressW(m, L"host_close");
     r_send = (t_send)(void *)GetProcAddressW(m, L"host_send");
@@ -363,11 +419,19 @@ static void attach_diag(void)
     }
 }
 
+__declspec(dllexport) void akb_focus_start(void)
+{
+    attach_diag();
+    conn_focus_start();
+    dongle_watch_start(TRUE);
+}
+
 BOOL WINAPI DllMain(HANDLE inst, DWORD reason, LPVOID reserved)
 {
     (void)inst; (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
         InitializeCriticalSection(&g_tx_cs);
+        dev_init();
         QueryPerformanceFrequency(&g_qpf);
     } else if (reason == DLL_PROCESS_DETACH && g_rac_route) {
         if (g_rac_release)
@@ -393,10 +457,19 @@ __declspec(dllexport) int host_init(void)
         }
     }
     attach_diag();
+    if (!g_real_hooked && g_event)
+        g_event("libBoxUSB_real: CreateThread import not found; libusb timer thread stays at 251", 0, 0);
     conn_start();
+    dongle_watch_start(FALSE);
     r = r_init();
+    EnterCriticalSection(&g_tx_cs);
+    drop_queued();
+    g_link = r >= 0;
+    LeaveCriticalSection(&g_tx_cs);
     memset(&g_rx, 0, sizeof(g_rx));
     memset(&g_tx, 0, sizeof(g_tx));
+    rxf_reset(&g_rxf);
+    dongle_host_up(r >= 0);
     if (g_event)
         g_event("host_init", r, now_us() - t0);
     return r;
@@ -407,7 +480,13 @@ __declspec(dllexport) int host_close(void)
     int r;
     if (!load_real())
         return -1;
+    EnterCriticalSection(&g_tx_cs);
+    g_link = FALSE;
+    drop_queued();
+    LeaveCriticalSection(&g_tx_cs);
     conn_session_end("dongle link closed");
+    dev_link_down();
+    dongle_host_up(FALSE);
     r = r_close();
     if (g_event)
         g_event("host_close", r, 0);
@@ -427,6 +506,23 @@ static int g_npending;
 static BYTE *g_raw[MAX_RAW];
 static DWORD g_rawlen[MAX_RAW];
 static int g_nraw;
+
+/* Caller holds g_tx_cs */
+static void drop_queued(void)
+{
+    while (g_nraw)
+        free(g_raw[--g_nraw]);
+    g_npending = 0;
+}
+
+static void dropped(DWORD what)
+{
+    static DWORD last;
+    if (g_event && GetTickCount() - last > 5000) {
+        last = GetTickCount();
+        g_event("send dropped: dongle link closed", (int)what, 0);
+    }
+}
 
 static void flush_pending(void)
 {
@@ -460,11 +556,18 @@ static void flush_pending(void)
 
 void akb_send_raw(const BYTE *msg, DWORD len)
 {
-    BYTE *c = malloc(len);
-    if (!c)
-        return;
-    memcpy(c, msg, len);
+    BYTE *c;
     EnterCriticalSection(&g_tx_cs);
+    if (!g_link) {
+        LeaveCriticalSection(&g_tx_cs);
+        dropped(len >= 12 ? rd32(msg + 8) : 0);
+        return;
+    }
+    if (!(c = malloc(len))) {
+        LeaveCriticalSection(&g_tx_cs);
+        return;
+    }
+    memcpy(c, msg, len);
     if (g_nraw == MAX_RAW) {
         /* AutoKit stuck mid-message: drop the oldest audio */
         free(g_raw[0]);
@@ -482,6 +585,11 @@ void akb_send_raw(const BYTE *msg, DWORD len)
 __declspec(dllexport) void akb_send_command(DWORD cmd)
 {
     EnterCriticalSection(&g_tx_cs);
+    if (!g_link) {
+        LeaveCriticalSection(&g_tx_cs);
+        dropped(cmd);
+        return;
+    }
     if (g_npending < MAX_PENDING)
         g_pending[g_npending++] = cmd;
     flush_pending();
@@ -496,6 +604,10 @@ __declspec(dllexport) int host_send(const void *buf, unsigned len, unsigned time
     if (!load_real())
         return -1;
     EnterCriticalSection(&g_tx_cs);
+    if (!g_link) {
+        LeaveCriticalSection(&g_tx_cs);
+        return -1;
+    }
     /* AutoKit's mic choice (Command 15 = dongle mic) rewritten to the car's
        or phone's, wherever it falls in the stream (mic.c) */
     buf = mic_tx_filter(buf, len);
@@ -519,35 +631,102 @@ __declspec(dllexport) int host_send(const void *buf, unsigned len, unsigned time
     return r;
 }
 
+/* A pause in dongle data while phone audio was flowing, for the log.
+   At most 30 a minute. */
+static void rx_gap(DWORD gap, DWORD away)
+{
+    static DWORD t0, n;
+    WCHAR w[160];
+    DWORD now = GetTickCount();
+    if (now - t0 >= 60000) {
+        t0 = now;
+        n = 0;
+    }
+    if (++n > 30)
+        return;
+    _snwprintf(w, 159, L"AKD usb rx: nothing for %lu ms during playback, reader away %lu ms of it (%ls)\r\n", gap,
+               away, away * 2 > gap ? L"SYNC side" : L"dongle/link side");
+    w[159] = 0;
+    OutputDebugStringW(w);
+}
+
+static int recv_feed(BYTE *buf, int len, unsigned timeout)
+{
+    static BYTE *stage;
+    static int stage_n;
+    static BOOL direct; /* not filtering */
+    int r;
+    unsigned o;
+    if (!stage && !direct && len > 0) {
+        if (dongle_log_on() && (stage = malloc(len)) != NULL)
+            stage_n = len;
+        else
+            direct = TRUE;
+        dongle_rxf(!direct);
+    }
+    if (direct || len <= 0) {
+        r = r_recv(buf, len, timeout);
+        if (r > 0)
+            feed(&g_rx, 0, buf, (DWORD)r);
+        return r;
+    }
+    if (g_rxf.qn)
+        return (int)rxf_drain(&g_rxf, buf, (unsigned)len);
+    if (len > stage_n) {
+        BYTE *s = malloc(len);
+        if (s) {
+            free(stage);
+            stage = s;
+            stage_n = len;
+        } else {
+            len = stage_n;
+        }
+    }
+    do {
+        int want = dongle_drop_log();
+        r = r_recv(stage, len, timeout);
+        if (r <= 0)
+            return r;
+        feed(&g_rx, 0, stage, (DWORD)r);
+        o = rxf_run(&g_rxf, stage, (unsigned)r, buf, (unsigned)len, want, 153);
+    } while (!o);
+    return (int)o;
+}
+
 /* Only AutoKit's single reader thread calls this, so g_rx needs no lock */
 __declspec(dllexport) int host_recv(void *buf, int len, unsigned timeout)
 {
-    DWORD t0 = now_us();
+    static DWORD rx_ok, rx_ret, rx_away, reader;
+    DWORD t0 = now_us(), t;
     int r;
 
     if (!load_real())
         return -1;
-    {
-        /* AutoKit's single USB reader feeds both audio and video: keep it
-           above the decoder (251) so bursts are drained on time and the
-           audio queue doesn't run dry */
-        static DWORD raised_tid;
-        DWORD tid = GetCurrentThreadId();
-        if (tid != raised_tid) {
-            raised_tid = tid;
-            if (CeGetThreadPriority(GetCurrentThread()) > 249) {
-                CeSetThreadPriority(GetCurrentThread(), 249);
-                if (g_event)
-                    g_event("usb reader thread -> priority 249", 249, 0);
-            }
+    if (GetCurrentThreadId() != reader) {
+        /* A new session's reader. It feeds both audio and video: keep it
+           above the decoder (251) so bursts are drained on time */
+        reader = GetCurrentThreadId();
+        rx_ok = rx_ret = rx_away = 0;
+        if (CeGetThreadPriority(GetCurrentThread()) > 249) {
+            CeSetThreadPriority(GetCurrentThread(), 249);
+            if (g_event)
+                g_event("usb reader thread -> priority 249", 249, 0);
         }
     }
-    r = r_recv(buf, len, timeout);
-    if (r > 0)
-        feed(&g_rx, 0, (BYTE *)buf, (DWORD)r);
+    t = GetTickCount();
+    if (rx_ret)
+        rx_away += t - rx_ret;
+    r = recv_feed((BYTE *)buf, len, timeout);
+    rx_ret = GetTickCount();
+    if (r > 0) {
+        if (rx_ok && rx_ret - rx_ok >= 300 && g_last_pcm && (int)(rx_ok - g_last_pcm) < 500)
+            rx_gap(rx_ret - rx_ok, rx_away);
+        rx_ok = rx_ret;
+        rx_away = 0;
+    }
     if (g_hostui_tick && GetTickCount() - g_hostui_tick > 1500) {
         /* If AutoKit didn't hide itself for RequestHostUI, hide its window:
-           akstart then exits and SyncAppsRunner shows Ford's menu */
+           akstart then exits and AppRunner shows Ford's menu */
         HWND w = FindWindowW(L"AutoPlay", NULL);
         g_hostui_tick = 0;
         if (w && IsWindowVisible(w))
@@ -555,7 +734,6 @@ __declspec(dllexport) int host_recv(void *buf, int len, unsigned timeout)
     }
     if (g_media_start) {
         g_media_start = FALSE;
-        g_media_seen = TRUE;
         if (conn_route_allowed())
             media_route();
     }
@@ -572,6 +750,7 @@ __declspec(dllexport) int host_recv(void *buf, int len, unsigned timeout)
         akb_send_command(GetFileAttributesW(path) != 0xFFFFFFFF ? 22 : 23);
         if (mic_mode_command())
             akb_send_command(mic_mode_command()); /* microphone, see host_send */
+        dongle_open_reply();
     }
     else if (r < 0) {
         if (r != -1)

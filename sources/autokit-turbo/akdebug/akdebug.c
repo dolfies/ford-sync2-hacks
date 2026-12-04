@@ -4,7 +4,8 @@
  * Installed as AutoKit.exe, so starting AutoKit from the SYNC menu runs it under the Win32 debug API.
  
  * Everything goes to one file, akdebug.log, in the folder named by
- * akdebug.cfg (the USB stick; falls back to the AutoKit folder):
+ * akdebug.cfg; "auto" = the root of the stick in any port (moved there when
+ * one is plugged in later), else the AutoKit folder:
  *   - a system report: OS, CPU, memory, storage, display, registry, running
  *     processes/threads, AutoKit folder listing and config files
  *   - every 2 s: CPU use and priority of each AutoKit thread, system idle,
@@ -17,13 +18,14 @@
 #include <windows.h>
 #include <stdio.h>
 #include "akt_toolhelp.h"
+#include "akt_stick.h"
 
 #define MAX_THREADS 96
 #define MAX_MODS 128
 #define MAX_DEBUG_LINES 20000
 #define MAX_LOG_BYTES (40u << 20)
 #define REPORT_MS 2000
-#define DEFAULT_EXE L"\\SyncExtendedPack\\Apps\\Media\\AutoKit\\AutoKit.exe"
+#define DEFAULT_EXE L"\\Sync2Hacks\\AutoKit\\AutoKit.exe"
 
 int WINAPI CeGetThreadPriority(HANDLE);
 DWORD WINAPI GetIdleTime(void);
@@ -32,7 +34,7 @@ BOOL KernelIoControl(DWORD, LPVOID, DWORD, LPVOID, DWORD, LPDWORD);
 static FILE *g_log;
 static WCHAR g_dir[MAX_PATH], g_logdir[MAX_PATH];
 static DWORD g_pid, g_bytes;
-static BOOL g_full;
+static BOOL g_full, g_auto, g_local;
 
 typedef struct {
     DWORD id;
@@ -47,41 +49,107 @@ typedef struct { DWORD base, end; char name[32]; } Mod;
 static Mod g_mods[MAX_MODS];
 static int g_nmods, g_unnamed;
 
-/* The debug loop and the system sampler thread both write the log */
-static CRITICAL_SECTION g_log_cs;
+/* Lines go to a memory buffer */
+#define LOG_BUF (256u << 10)
+static CRITICAL_SECTION g_log_cs;  /* g_buf, g_buf_n, g_bytes, g_full */
+static CRITICAL_SECTION g_file_cs; /* g_log */
+static char g_buf_a[LOG_BUF], g_buf_b[LOG_BUF], *g_buf = g_buf_a;
+static DWORD g_buf_n;
+static HANDLE g_write_ev;
+
+/* Pending lines to the file, now (any thread but the debug loop, or a crash) */
+static void flush_log(void)
+{
+    char *out;
+    DWORD n;
+    EnterCriticalSection(&g_file_cs);
+    EnterCriticalSection(&g_log_cs);
+    out = g_buf;
+    n = g_buf_n;
+    g_buf = g_buf == g_buf_a ? g_buf_b : g_buf_a;
+    g_buf_n = 0;
+    LeaveCriticalSection(&g_log_cs);
+    if (n && g_log) {
+        fwrite(out, 1, n, g_log);
+        fflush(g_log);
+    }
+    LeaveCriticalSection(&g_file_cs);
+}
+
+/* Debug loop: hand the write to log_writer */
+static void kick_log(void)
+{
+    if (g_write_ev)
+        SetEvent(g_write_ev);
+    else
+        flush_log();
+}
+
+static DWORD WINAPI log_writer(LPVOID arg)
+{
+    (void)arg;
+    for (;;) {
+        WaitForSingleObject(g_write_ev, REPORT_MS);
+        flush_log();
+    }
+    return 0;
+}
+
+static DWORD g_dropped;
+static void log_append(const char *s, DWORD n)
+{
+    char note[64];
+    if (g_dropped && g_buf_n + 64 + n <= LOG_BUF) {
+        _snprintf(note, sizeof(note) - 1, "*** %lu log lines dropped (writer behind) ***\n", g_dropped);
+        note[sizeof(note) - 1] = 0;
+        memcpy(g_buf + g_buf_n, note, strlen(note));
+        g_buf_n += (DWORD)strlen(note);
+        g_dropped = 0;
+    }
+    if (g_buf_n + n > LOG_BUF) {
+        g_dropped++;
+        if (g_write_ev)
+            SetEvent(g_write_ev);
+        return;
+    }
+    memcpy(g_buf + g_buf_n, s, n);
+    g_buf_n += n;
+}
 
 static void logf_(const char *fmt, ...)
 {
+    static const char full[] = "\n*** log size limit reached, logging stopped ***\n";
+    char line[1200];
     va_list ap;
+    DWORD n;
+    va_start(ap, fmt);
+    _vsnprintf(line, sizeof(line) - 1, fmt, ap);
+    va_end(ap);
+    line[sizeof(line) - 1] = 0;
+    n = (DWORD)strlen(line);
     EnterCriticalSection(&g_log_cs);
     if (!g_full) {
-        va_start(ap, fmt);
-        g_bytes += vfprintf(g_log, fmt, ap);
-        va_end(ap);
+        log_append(line, n);
+        g_bytes += n;
         if (g_bytes > MAX_LOG_BYTES) {
-            fprintf(g_log, "\n*** log size limit reached, logging stopped ***\n");
+            log_append(full, sizeof(full) - 1);
             g_full = TRUE;
         }
     }
     LeaveCriticalSection(&g_log_cs);
 }
 
-static void flush_log(void)
-{
-    EnterCriticalSection(&g_log_cs);
-    if (g_log)
-        fflush(g_log);
-    LeaveCriticalSection(&g_log_cs);
-}
-
 static void close_log(void)
 {
+    flush_log();
+    EnterCriticalSection(&g_file_cs);
     EnterCriticalSection(&g_log_cs);
     g_full = TRUE;
+    LeaveCriticalSection(&g_log_cs);
     if (g_log)
         fclose(g_log);
     g_log = NULL;
-    LeaveCriticalSection(&g_log_cs);
+    LeaveCriticalSection(&g_file_cs);
 }
 
 /* Sampler thread only. The snapshot is taken without holding g_log_cs; the results are applied under it */
@@ -346,6 +414,7 @@ static void sys_report(void)
    stopped in a debug event, so they never run on the thread that services
    debug events: module names and system CPU are sampled here */
 static void system_report(void);
+static void follow_stick(void);
 
 static DWORD WINAPI sampler(LPVOID arg)
 {
@@ -355,6 +424,7 @@ static DWORD WINAPI sampler(LPVOID arg)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     for (;;) {
         Sleep(REPORT_MS * SYS_EVERY);
+        follow_stick();
         refresh_modules();
         sys_report();
     }
@@ -398,7 +468,7 @@ static void report(void)
     g_last_tick = now;
     g_last_idle = idle;
     g_reports++;
-    flush_log();
+    kick_log();
 }
 
 typedef struct {
@@ -577,8 +647,9 @@ static void system_report(void)
     logf_("memory: load %lu%%, phys %lu/%lu KB free, virtual %lu/%lu KB free\n", ms.dwMemoryLoad,
           ms.dwAvailPhys / 1024, ms.dwTotalPhys / 1024, ms.dwAvailVirtual / 1024, ms.dwTotalVirtual / 1024);
     disk(L"\\");
-    disk(L"\\SyncExtendedPack");
-    disk(L"\\USB Disk");
+    disk(L"\\Sync2Hacks");
+    if (g_logdir[0])
+        disk(g_logdir);
     dc = GetDC(NULL);
     logf_("display: %dx%d (metrics %dx%d), %d bpp, planes %d, rastercaps %08x, dpi %d\n",
           GetDeviceCaps(dc, HORZRES), GetDeviceCaps(dc, VERTRES), GetSystemMetrics(SM_CXSCREEN),
@@ -688,7 +759,7 @@ static void debug_string(HANDLE proc, DWORD tid, OUTPUT_DEBUG_STRING_INFO *ds)
     }
 }
 
-/* akdebug.cfg: one folder path, UTF-16LE (as the installer writes it) or ASCII */
+/* akdebug.cfg: a folder path or "auto", UTF-16LE (as the installer writes it) or ASCII */
 static void read_cfg(void)
 {
     WCHAR path[MAX_PATH];
@@ -714,6 +785,8 @@ static void read_cfg(void)
     n = wcslen(g_logdir);
     while (n && (g_logdir[n - 1] == L'\n' || g_logdir[n - 1] == L'\r' || g_logdir[n - 1] == L'\\'))
         g_logdir[--n] = 0;
+    if ((g_auto = !_wcsicmp(g_logdir, L"auto")) != 0)
+        akt_find_stick(g_logdir);
 }
 
 static BOOL open_log(void)
@@ -724,8 +797,39 @@ static BOOL open_log(void)
         if ((g_log = _wfopen(p, L"a")) != NULL)
             return TRUE;
     }
+    g_local = TRUE;
     _snwprintf(p, MAX_PATH, L"%s\\akdebug.log", g_dir);
     return (g_log = _wfopen(p, L"a")) != NULL;
+}
+
+/* Sampler thread, "auto" only: a stick plugged in after the start gets the
+   log so far and the rest of it */
+static void follow_stick(void)
+{
+    WCHAR dir[MAX_PATH], from[MAX_PATH], to[MAX_PATH];
+    char buf[4096];
+    FILE *src, *dst;
+    size_t n;
+    if (!g_auto || !g_local || !akt_find_stick(dir))
+        return;
+    _snwprintf(from, MAX_PATH, L"%s\\akdebug.log", g_dir);
+    _snwprintf(to, MAX_PATH, L"%s\\akdebug.log", dir);
+    flush_log();
+    EnterCriticalSection(&g_file_cs); /* the buffer keeps filling meanwhile */
+    if (g_log && (dst = _wfopen(to, L"a")) != NULL) {
+        fclose(g_log);
+        if ((src = _wfopen(from, L"r")) != NULL) {
+            while ((n = fread(buf, 1, sizeof(buf), src)) > 0)
+                fwrite(buf, 1, n, dst);
+            fclose(src);
+            DeleteFileW(from);
+        }
+        g_log = dst;
+        g_local = FALSE;
+        wcscpy(g_logdir, dir);
+        fprintf(g_log, "--- log moved to %ls ---\n", dir);
+    }
+    LeaveCriticalSection(&g_file_cs);
 }
 
 int WINAPI WinMain(HINSTANCE a, HINSTANCE b, LPWSTR cmd_line, int d)
@@ -741,6 +845,7 @@ int WINAPI WinMain(HINSTANCE a, HINSTANCE b, LPWSTR cmd_line, int d)
 
     (void)a; (void)b; (void)d;
     InitializeCriticalSection(&g_log_cs);
+    InitializeCriticalSection(&g_file_cs);
     n = GetModuleFileNameW(NULL, g_dir, MAX_PATH);
     while (n && g_dir[n - 1] != L'\\')
         n--;
@@ -748,6 +853,15 @@ int WINAPI WinMain(HINSTANCE a, HINSTANCE b, LPWSTR cmd_line, int d)
     read_cfg();
     if (!open_log())
         return 1;
+    if ((g_write_ev = CreateEventW(NULL, FALSE, FALSE, NULL)) != NULL) {
+        HANDLE h = CreateThread(NULL, 0, log_writer, NULL, 0, NULL);
+        if (h)
+            CloseHandle(h); /* normal priority: below the debug loop, level with AutoKit */
+        else {
+            CloseHandle(g_write_ev);
+            g_write_ev = NULL;
+        }
+    }
 
     _snwprintf(exe, MAX_PATH, L"%s\\AutoKit_real.exe", g_dir);
     if (GetFileAttributesW(exe) != 0xFFFFFFFF)

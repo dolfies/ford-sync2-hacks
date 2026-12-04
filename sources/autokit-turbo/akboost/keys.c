@@ -18,8 +18,8 @@
  *   Source             tap = select; hold >= 0.7 s = home (200)
  *   Sound              play/pause (203)
  *   Push-to-talk       5 + 6 voice button (Google Assistant / Siri)
- *   CD Eject           exit to SYNC
- 
+ *   CD Eject           tap = exit to SYNC; hold >= 1.5 s = close AutoKit
+ *
  * Every key press is logged as "AKD keys: ..." so unknown keys can be found.
  */
 #include <windows.h>
@@ -45,7 +45,10 @@ BOOL WINAPI ReadMsgQueue(HANDLE, LPVOID, DWORD, LPDWORD, DWORD, DWORD *);
 #define END_CMD (-8)       /* decline / hang up a call */
 #define SELECT_HOME_CMD (-9) /* tap = select (104 + 105), hold = home (200) */
 #define HOLD_HOME_MS 700   /* also the Phone hold that hangs up */
+#define HOLD_CLOSE_MS 1500 /* Eject */
 #define AFTER_HOLD_IGNORE_MS 1500 /* a tap this soon after a hold is ignored */
+#define CLOSE_MIN_MS 2500  /* libBoxUSB's Ford UI re-shows (last at 2.2 s) */
+#define CLOSE_MAX_MS 10000 /* keys never came up */
 #define CALL_ACCEPT 300
 #define CALL_REJECT 301
 #define MAX_MAP 64
@@ -87,6 +90,10 @@ static DWORD g_hold_end;        /* when the last hold ended */
 
 void akb_say(const char *fmt, ...);
 BOOL akb_reverse(void);
+void akb_ford_restore(const char *why);
+void akb_clock_hide(void);
+void akb_devices_hide(void);
+BOOL akb_keys_any_down(void);
 
 static int lookup(DWORD id)
 {
@@ -180,17 +187,49 @@ static void exit_to_menu(HWND w)
     ShowWindow(w, SW_HIDE);
 }
 
+static DWORD WINAPI close_thread(LPVOID w)
+{
+    typedef void (*t_fn)(void);
+    HMODULE box = GetModuleHandleW(L"libBoxUSB.dll");
+    t_fn begin = box ? (t_fn)(void *)GetProcAddressW(box, L"akb_close_begin") : NULL;
+    t_fn end = box ? (t_fn)(void *)GetProcAddressW(box, L"akb_close_end") : NULL;
+    HANDLE ev = OpenEventW(EVENT_ALL_ACCESS, FALSE, L"AKTurbo/Closed");
+    DWORD t0 = GetTickCount();
+
+    if (ev) {
+        SetEvent(ev); /* akpre: no pre-launch until SYNC wakes up again */
+        CloseHandle(ev);
+    }
+    if (begin)
+        begin();
+    else
+        ShowWindow((HWND)w, SW_HIDE);
+    while (GetTickCount() - t0 < CLOSE_MIN_MS || (akb_keys_any_down() && GetTickCount() - t0 < CLOSE_MAX_MS))
+        Sleep(50);
+    akb_ford_restore("AutoKit closed");
+    akb_clock_hide();
+    akb_devices_hide();
+    if (end)
+        end();
+    akb_say("keys: AutoKit closed");
+    Sleep(300); /* let the line reach the log */
+    TerminateProcess(GetCurrentProcess(), 0);
+    return 0;
+}
+
 static void on_key(DWORD id, BOOL pressed, BYTE flags, BYTE src)
 {
     DWORD k = id - 11000;
-    BOOL was = k < sizeof(g_down) ? g_down[k] : 0;
+    BOOL was = k < sizeof(g_down) ? g_down[k] : 0, held;
     HWND w;
     int cmd;
 
     if (k < sizeof(g_down)) {
         g_down[k] = (BYTE)pressed;
-        if (pressed && !was)
+        if (pressed && !was) {
             g_down_tick[k] = GetTickCount();
+            g_hold_fired[k] = 0;
+        }
     }
     if (pressed == was)
         return; /* hold-threshold updates */
@@ -200,27 +239,21 @@ static void on_key(DWORD id, BOOL pressed, BYTE flags, BYTE src)
             w ? "" : "[AutoKit not in front] ", cmd);
     if (!w || !cmd)
         return;
+    held = k < sizeof(g_hold_fired) && g_hold_fired[k]; /* keys_hold_tick acted on this press */
     if (cmd == PHONE_CMD) {
-        /* tap = answer; a hold hung up already (keys_hold_tick) */
-        if (pressed) {
-            if (k < sizeof(g_hold_fired))
-                g_hold_fired[k] = 0;
-        } else if (k < sizeof(g_hold_fired) && g_hold_fired[k]) {
-            g_hold_fired[k] = 0;
-        } else if (call_state()) {
+        /* tap = answer; a hold hung up already */
+        if (!pressed && !held && call_state()) {
             send_cmd(CALL_ACCEPT);
             call_sent(CALL_ACCEPT, " (Phone)");
         }
         return;
     }
     if (cmd == SELECT_HOME_CMD) {
-        /* A hold sends home as soon as it reaches HOLD_HOME_MS (keys_hold_tick)
-           and nothing more; a tap selects on release */
-        if (pressed) {
-            if (k < sizeof(g_hold_fired))
-                g_hold_fired[k] = 0;
-        } else if (k < sizeof(g_hold_fired) && g_hold_fired[k]) {
-            g_hold_fired[k] = 0;
+        /* A hold sends home as soon as it reaches HOLD_HOME_MS and nothing
+           more; a tap selects on release */
+        if (pressed)
+            return;
+        if (held) {
             g_hold_end = GetTickCount() | 1;
         } else if (g_hold_end && GetTickCount() - g_hold_end < AFTER_HOLD_IGNORE_MS) {
             akb_say("keys: %lu tap right after a hold ignored", id);
@@ -240,7 +273,7 @@ static void on_key(DWORD id, BOOL pressed, BYTE flags, BYTE src)
     }
     if (cmd == EXIT_CMD) {
         /* On release: the press and the release both reach only us */
-        if (!pressed)
+        if (!pressed && !held)
             exit_to_menu(w);
         return;
     }
@@ -260,11 +293,11 @@ static void on_key(DWORD id, BOOL pressed, BYTE flags, BYTE src)
     }
 }
 
-/* Called from the key thread every <= 100 ms: home for a held Source, hang
-   up for a held Phone */
+/* Called from the key thread every <= 100 ms */
 static void keys_hold_tick(void)
 {
     DWORD now = GetTickCount(), k;
+    HWND w;
     for (k = 0; k < sizeof(g_down); k++) {
         int cmd;
         if (!g_down[k] || g_hold_fired[k] || now - g_down_tick[k] < HOLD_HOME_MS)
@@ -278,6 +311,18 @@ static void keys_hold_tick(void)
             g_hold_fired[k] = 1;
             send_cmd(CALL_REJECT);
             call_sent(CALL_REJECT, " (Phone held)");
+        } else if (cmd == EXIT_CMD && now - g_down_tick[k] >= HOLD_CLOSE_MS && (w = autokit_front()) != NULL) {
+            static BOOL closing;
+            HANDLE h;
+            g_hold_fired[k] = 1;
+            if (closing)
+                continue;
+            closing = TRUE;
+            akb_say("keys: %lu held -> close AutoKit", 11000 + k);
+            if ((h = CreateThread(NULL, 0, close_thread, w, 0, NULL)) != NULL) {
+                SetThreadPriority(h, THREAD_PRIORITY_HIGHEST);
+                CloseHandle(h);
+            }
         }
     }
 }
@@ -285,10 +330,11 @@ static void keys_hold_tick(void)
 static BOOL keys_holding(void)
 {
     DWORD k;
-    for (k = 0; k < sizeof(g_down); k++)
-        if (g_down[k] && !g_hold_fired[k] &&
-            (lookup(11000 + k) == SELECT_HOME_CMD || lookup(11000 + k) == PHONE_CMD))
+    for (k = 0; k < sizeof(g_down); k++) {
+        int cmd = g_down[k] && !g_hold_fired[k] ? lookup(11000 + k) : 0;
+        if (cmd == SELECT_HOME_CMD || cmd == PHONE_CMD || cmd == EXIT_CMD)
             return TRUE;
+    }
     return FALSE;
 }
 

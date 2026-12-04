@@ -692,15 +692,17 @@ static int akp_decode_locked(const AVPacket *avpkt, DWORD *dec_us, HWND win, HWN
         BOOL bad = refs + 2 + akp_sec_defer < akp_sec_pics || akv_refresh_max > 60000 || akp_sec_wait > 100000 ||
                    akp_behind_max >= 6;
         if (++sec_logs <= 20 || sec_logs % 30 == 0 || (bad && ++bad_logs <= 300))
-            akv_log("VPU last %lu ms%s: %lu decoded, %lu pictures written, %lu refreshes (avg %lu us, max %lu us), "
-                    "waited %lu ms for the display, behind for up to %lu packets (%lu pictures shown late or skipped)",
+            akv_log("VPU last %lu ms%s: %lu decoded, %lu pictures written, %lu refreshes (avg %lu us, min %lu us, "
+                    "max %lu us), waited %lu ms for the display, behind for up to %lu packets (%lu pictures shown "
+                    "late or skipped)",
                     GetTickCount() - akp_sec_t, bad ? " (TROUBLE)" : "", akp_sec_dec, akp_sec_pics, refs,
-                    refs ? akv_refresh_us / refs : 0, akv_refresh_max, akp_sec_wait / 1000, akp_behind_max,
-                    akp_sec_defer);
+                    refs ? akv_refresh_us / refs : 0, refs ? akv_refresh_min : 0, akv_refresh_max,
+                    akp_sec_wait / 1000, akp_behind_max, akp_sec_defer);
         akp_sec_t = GetTickCount();
         akp_sec_dec = akp_sec_pics = akp_sec_wait = akp_sec_defer = akp_behind_max = 0;
         akp_sec_ref = akv_refreshes;
         akv_refresh_us = akv_refresh_max = 0;
+        akv_refresh_min = 0xFFFFFFFF;
     }
     if (*dec_us > AKP_SLOW_US) {
         static int slow_logs;
