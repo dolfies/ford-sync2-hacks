@@ -1,7 +1,5 @@
 #!/bin/sh
 set -e
-: "${CEGCC_BIN:=$HOME/ce/tc/bin}"
-export PATH="$CEGCC_BIN:$PATH"
 cd "$(dirname "$0")"
 
 arm-mingw32ce-gcc -O2 -march=armv4t -Wall -Wextra \

@@ -1,5 +1,4 @@
 set -e
-export PATH=$HOME/ce/tc/bin:$PATH
 cd "$(dirname "$0")"
 arm-mingw32ce-gcc -O2 -march=armv4t -Wall -Wextra -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns \
   -shared -nostartfiles -nostdlib -Wl,--entry,DllEntry akbtn.c -o akbtn.dll -lcoredll -lgcc \

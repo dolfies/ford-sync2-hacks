@@ -1,5 +1,4 @@
 set -e
-export PATH=$HOME/ce/tc/bin:$PATH
 cd "$(dirname "$0")"
 CFLAGS="-O2 -march=armv4t -Wall -Wextra -I../common -shared -static-libgcc -Wl,--major-subsystem-version,6"
 arm-mingw32ce-gcc $CFLAGS avcodec.c -o avcodec-56.dll

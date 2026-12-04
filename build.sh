@@ -1,11 +1,12 @@
 #!/bin/sh
 # Rebuilds every CE binary, runs every patch script
-# Needs cegcc arm-mingw32ce at $CEGCC_BIN and Python 3 with Pillow + pefile
+# Needs cegcc's arm-mingw32ce-* on PATH (or its bin dir in $CEGCC_BIN) and Python 3 with Pillow + pefile
 
 set -e
 cd "$(dirname "$0")"
-: "${CEGCC_BIN:=$HOME/ce/tc/bin}"
-export PATH="$CEGCC_BIN:$PATH"
+if [ -n "$CEGCC_BIN" ]; then
+    export PATH="$CEGCC_BIN:$PATH"
+fi
 
 AKT=sources/autokit-turbo
 VEN=vendor

@@ -60,13 +60,13 @@ If enabled, AutoKit logs to `\SyncExtendedPack\Apps\Media\AutoKit\akdebug.log`. 
 To build the payloads from source, you will need:
 
 - Python 3.11+
-- `cegcc` cross-compiler for WinCE 6 (i.MX51)
+- `cegcc` cross-compiler for WinCE 6 (i.MX51), with `arm-mingw32ce-*` on `PATH`
 - `Pillow` and `pefile` for the Python build tooling
 
-Build:
+If the toolchain isn't on `PATH`, point `CEGCC_BIN` at its `bin` directory, otherwise omit the env var:
 
 ```sh
-./build.sh
+CEGCC_BIN=/opt/cegcc/bin ./build.sh
 python sync2hacks.py build --zip
 ```
 

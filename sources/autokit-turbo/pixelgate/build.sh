@@ -1,5 +1,4 @@
 set -e
-export PATH=$HOME/ce/tc/bin:$PATH
 cd "$(dirname "$0")"
 arm-mingw32ce-gcc -O2 -march=armv4t -Wall -Wextra -I../common -c pixelgate.c -o pixelgate.o
 arm-mingw32ce-gcc -march=armv4t -c thunks.S -o thunks.o
