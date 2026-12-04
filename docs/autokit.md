@@ -8,24 +8,22 @@ It also completely reimplements audio, adds support for the car's physical butto
 
 ## Config files
 
-AutoKit is configured by **presence** of marker files or by one-line
-text files, each dropped into `\SyncExtendedPack\Apps\Media\AutoKit\`.
+AutoKit is configured by **presence** of marker files or one-line
+text files, each dropped into `\Sync2Hacks\AutoKit\`.
 
 It is not recommended to change any of these unless actively debugging or developing.
 
-Delete any of these on the stick's AutoKit payload before copying it over,
-or create them directly on the car with Total Commander and reboot.
+Create or delete them on the car with Total Commander and reboot. Reinstalling
+wipes the folder, so files you added are gone and AutoKit's settings reset.
 
 ### Base
 
-Read by `AutoKit.exe` itself, not by any of our DLLs. Most are made redundant by the turbo build (hardware video decode, our audio pipeline, our mic routing) but AutoKit still looks at them for its own branches.
-
-| File           | Kind   | Effect                                                                                                                                                                       |
-| -------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `screenconfig` | text   | `W,H,FPS`. Shipped as `800,480,30`; delete it for 15 fps.                                                                                                                    |
-| `fullscreen`   | marker | Fullscreen rendering.                                                                                                                                                        |
-| `audio_volume` | text   | AutoKit-managed volume (0-100). The car's own volume controls Android Auto like any other source, so this just sets AutoKit's internal mixer level. Default is 50 (neutral). |
-| `lang`         | text   | AutoKit's UI language code. We currently only support English.                                                                                                               |
+| File             | Kind   | Effect                                                                                 |
+| ---------------- | ------ | -------------------------------------------------------------------------------------- |
+| `screenconfig`   | text   | `W,H,FPS` of the requested stream. Shipped as `800,480,30`; default 800x480 at 15 fps. |
+| `lang`           | text   | AutoKit UI language code.                                                              |
+| `carkit.ver`     | marker | Open message box version 2 instead of 17.                                              |
+| `HaveBackCarBug` | marker | Repurposed to toggle [adapter logging](#adapter-log).                                  |
 
 ### akboost.dll
 
@@ -55,20 +53,32 @@ Read by `AutoKit.exe` itself, not by any of our DLLs. Most are made redundant by
 | `nopower`     | marker | Don't run the power-watcher thread.                                                                                   |
 | `nopowerexit` | marker | Don't exit AutoKit on the car's power-down signal.                                                                    |
 
+### Adapter log
+
+**Car Auto Settings > Adapter log to USB stick** (off by default).
+
+While it is on, libBoxUSB turns on the dongle's own file log (`/etc/log_file` on the dongle). That takes effect from the dongle's next boot. 30 s after the first video, libBoxUSB fetches the log and saves it as `akdongle-<date>-<time>-<n>.log` at the root of the stick (`boxusb_proxy/dongle.c`).
+
 ### akpre.exe
 
 | File          | Kind   | Effect                              |
 | ------------- | ------ | ----------------------------------- |
 | `noprelaunch` | marker | Don't start AutoKit hidden at boot. |
 
+### avcodec-56.dll
+
+| File    | Kind   | Effect                                                                   |
+| ------- | ------ | ------------------------------------------------------------------------ |
+| `nocsc` | marker | Leaves the video overlay's black level as Ford's display driver sets it. |
+
 ### pixel.dll
 
-| File          | Kind   | Effect                                                                                                                                    |
-| ------------- | ------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `akdebug.cfg` | marker | pixel.dll loads `akdiag.dll` into AutoKit for in-process stats (hooks + decode counters). Only useful alongside the `debug_logging` unit. |
-| `ddhook`      | marker | akdiag also wraps DirectDraw surfaces for per-blit stats. Heavy; off by default.                                                          |
+| File          | Kind   | Effect                                                                                                                                                                                                                                         |
+| ------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `akdebug.cfg` | text   | Written by the `debug_logging` unit: `auto` (UTF-16), i.e. the log goes to the root of the stick in any port (the one with a `sync2hacks` folder first), and moves there if one is plugged in after AutoKit started; a folder path also works. |
+| `ddhook`      | marker | akdiag also wraps DirectDraw surfaces for per-blit stats. Heavy; off by default.                                                                                                                                                               |
 
 ## Crash recovery
 
 `akbtn_loading` is written just before loading the kernel driver, deleted after. It only survives if the load took SYNC down, so on the next boot akboost sees it and refuses to retry.
-Simply delete it to re-arm the mechanism.
+Simply delete it or reinstall to re-arm the mechanism.

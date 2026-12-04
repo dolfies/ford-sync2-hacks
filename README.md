@@ -5,26 +5,38 @@ to launch a custom installer.
 
 Alongside various tweaks and mods, the project also includes a custom build of AutoKit, enabling near-native integration of Android Auto and Apple CarPlay with a compatible dongle.
 
+Further details are in [docs/](docs/architecture.md).
+
 > [!WARNING]
 > This project is provided as-is, with no warranty. It may brick your head unit or otherwise damage your vehicle. Use at your own risk.
 
 ## Compatibility
 
-This project is only compatible with Ford SYNC 2 / MyFordTouch (2010-2016) head units. It has only been tested on firmware version 3.10.
-3.08 may work, please report back, though I don't see a reason to not update to the latest firmware version regardless.
+This project is only compatible with Ford SYNC 2 / MyFordTouch / MyLincolnTouch (2010-2016) head units. It has only been tested on firmware version 3.10.
+3.08 may work (some of the fixes might fail though), please report back, though I don't see a reason to not update to the latest firmware version regardless.
+
+#### A Note on SyncExtPack
+
+SyncExtPack, also known as SyncExtendedPack, was the first ever SYNC 2 mod project, and used to be paid/gatekept. At some point, it was dumped, mostly open-source, on [XDA](https://xdaforums.com/t/myford-touch-system-hack-enable-features-navigation-rear-view-camera-etc.3321397/page-100), for anyone to use.
+However, it still had plenty of closed-source and even obfuscated components. It also had DRM and an expiry system, and even *patched the SYNC 2 vulnerability these projects exploit* when installed,
+so you were beholden to it forever for updates and modifications. Fortunately, it left a backdoor, and this project is designed to work on cars that have it installed, removing all traces of it and undoing the changes it does.
+For this to work properly, the USB drive must be inserted into the first USB port on the head unit. If, for some reason, you have to use the second port, you can launch `sync2hacks/apply.exe` manually from Total Commander,
+which is typically included in SyncExtPack. Note that this means that attempting to install SyncExtPack on top of this project will break shit. If you want something from SyncExtPack, you can write your own sync2hacks unit to implement it.
 
 ## What it does
 
-The project builds and installs a payload that hooks into the stock SYNC wallpaper-loading flow, then launches a chooser on the vehicle display. From there, the user can select units to install or revert.
+The project builds and installs a payload that abuses an exploit in SYNC wallpapers, then launches a chooser on the vehicle display. From there, the user can select units (mods) to install or revert.
 
 Included functionality includes:
 
 - AutoKit app and integration
-- Disabling 911 Assist popups and icons
-- Replacing the nav-corner quadrant with a direct AutoKit entry point
 - Total Commander integration for file management
+- Disable 911 Assist popups and icons
+- Replace the nav-corner quadrant with a direct AutoKit entry point (this requires that your vehicle has navigation; feel free to make a nav enable patch if you don't have it!)
+- Fix the issue of the Ford HMI loading with the white door-unlock splash screen in front of it, the corner bezels getting stuck with the startup animation, and the shutdown animation not playing sometimes
+- Skip or change the startup, shutdown, and door-unlock animations and the door-unlock image (Ford, Lincoln, Mercury, THX, or your own, including a custom black Ford set)
 - Hidden engineering menu access (available in the factory diagnostic menu, hold `Eject` + `Seek >>` for 5 seconds)
-- Performance-related HMI tweaks
+- Performance-related tweaks
 
 ## AutoKit
 
@@ -34,28 +46,32 @@ The build is based on a hard-to-find 2022 WinCE 6 AutoKit build, with a multitud
 
 The button mappings are as follows:
 
-| Button                     | Action                         |
-| -------------------------- | ------------------------------ |
-| `Eject`                    | Exit AutoKit                   |
-| `Seek <<`                  | Previous track                 |
-| `Seek >>`                  | Next track                     |
-| `Sound`                    | Play / pause                   |
-| `Tune -`                   | Navigate left                  |
-| `Tune +`                   | Navigate right                 |
-| `Source`                   | OK (hold for home)             |
-| `Seek <<` (steering wheel) | Previous track AND answer call |
-| `Seek >>` (steering wheel) | Next track AND end call        |
+| Button                     | Action                                                     |
+| -------------------------- | ---------------------------------------------------------- |
+| `Eject`                    | Exit AutoKit (hold to close completely)                    |
+| `Seek <<`                  | Previous track                                             |
+| `Seek >>`                  | Next track                                                 |
+| `Sound`                    | Play / pause                                               |
+| `Tune -`                   | Navigate left                                              |
+| `Tune +`                   | Navigate right                                             |
+| `Source`                   | OK (hold for home)                                         |
+| `Seek <<` (steering wheel) | Previous track AND answer call                             |
+| `Seek >>` (steering wheel) | Next track AND end call                                    |
 
-These mappings are based off a Ford Escape button layout, but may make less sense on other vehicles (or the buttons might be different entirely!). Make an issue or pull request if you have a better mapping for your vehicle.
+These mappings are based off a Ford Escape button layout, but may make less sense on other vehicles (or the buttons might be different entirely!). Make an issue or pull request if you have a better mapping for your vehicle, and we'll get a per-car mapping system going.
 
 #### Logging
 
-If enabled, AutoKit logs to `\SyncExtendedPack\Apps\Media\AutoKit\akdebug.log`. If a USB stick is plugged in, the log will also be copied there. Logs may be enabled using the `debug_logging` unit.
+With the `debug_logging` unit installed, AutoKit runs under a logger that writes `akdebug.log` to the root of the USB stick plugged in when AutoKit starts. Any USB port works; a stick plugged in after AutoKit started gets the log so far. Without a stick, the background start at boot isn't logged and a start logs to `\Sync2Hacks\AutoKit\`. SYNC's own debug output (the kernel log, HMI warnings included) goes to `s2hklog.log` next to it. Reinstalling without the unit turns logging off.
+
+#### Troubleshooting
+
+If your SYNC 2 system ever gets fucked, you can try opening Total Commander by pressing and holding `Volume` and `Seek <<` for 3 seconds to help. You can also force reboot by pressing and holding the `Volume` and `Seek >>` buttons for 10 seconds. If it's still fucked after that, try plugging in a USB stick with the payload (and the `--reconfig` option) and rebooting again. If that still doesn't work, open an issue, but be aware that recovery is difficult at that point. Do also check your battery voltage!
 
 ## Build requirements
 
 > [!TIP]
-> Instead of building the payload yourself, you can download a prebuilt ZIP from the [releases page](https://github.com/dolfies/ford-sync2-hacks/releases/latest)!
+> Instead of building the payload yourself, you can download a prebuilt stick ZIP from the [releases page](https://github.com/dolfies/ford-sync2-hacks/releases/latest)!.
 
 To build the payloads from source, you will need:
 
@@ -78,24 +94,31 @@ cp -r ./stick/* /path/to/usb/
 
 ## Install on the vehicle
 
+These steps should preferrably be followed with the engine running.
+
 1. Prepare a FAT32-formatted USB stick with the payload
 2. Insert the USB into the vehicle
 3. On the SYNC display, go to:
    Menu → Settings → Display → Wallpaper → Add → usbX → `sync2hacks/Installer.jpg`
-4. Select the units you want to install
+4. Tap the units you want to install (rows tick and untick, `<` / `>` pick an option, drag or use the buttons to scroll), then Install and confirm.
 5. The system reboots and applies the selected changes
 
-The installer may be re-run by copying the payload again and plugging the stick back in.
+![The install chooser](docs/chooser.png)
 
-## Documentation
+With sync2hacks installed, you can plug in a stick and run the installer from Apps -> Install Applications / Updates. A stick built with `--reconfig` brings the installer up by itself when plugged in the first time.
+It's aware of what's currently installed, letting you configure the system without having to reinstall everything, and also updates existing units.
 
-Further details are in [docs/](docs/architecture.md).
+To remove everything and go back to stock, tick **UNINSTALL** in the chooser. Unplug the CarlinKit dongle first.
+
+## Contributions
+
+While I'm relatively happy with the current state of the mod, there are a lot of possibilities for future improvements. More QoL mods can always be created. Games would not be hard to add either. Theoretically, the entire Flash-based HMI could be replaced with a modern, more performant UI, with AutoKit rewritten and integrated directly. The SYNC 2 update files can easily be unpacked to extract the rootfs and all the components, and they're not super hard to analyze. While I'm probably not going to spend any time working on this, contributions are welcome!
 
 ## Credits
 
 Great thanks to:
 
-- the original authors of [SyncExtPack](https://xdaforums.com/t/myford-touch-system-hack-enable-features-navigation-rear-view-camera-etc.3321397/page-100#post-88264867), which this mod is based on,
+- the original authors of SyncExtPack, which this mod is based on,
 - Carlinkit for the experimental version of AutoKit that this project builds upon,
 - and [Total Commander](https://www.ghisler.com/) for their excellent file manager.
 
