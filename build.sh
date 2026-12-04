@@ -128,7 +128,7 @@ icon reboot Reboot.png S2HReboot.png
 
 # Total Commander
 mkdir -p $APPS/total_commander/$CAR/TotalCommander $APPS/total_commander/windows
-cp $VEN/totalcommander/TotalCmd.exe $APPS/total_commander/$CAR/TotalCommander/
+cp $VEN/totalcommander/TotalCmd.exe $VEN/totalcommander/*.tfx $APPS/total_commander/$CAR/TotalCommander/
 cp $PLUG/S2HTotalCmd.dll $APPS/total_commander/windows/
 icon total_commander Explorer.png S2HTotalCmd.png
 
