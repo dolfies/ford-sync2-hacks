@@ -13,7 +13,7 @@ from typing import Literal, Union
 @dataclass(frozen=True, slots=True)
 class Copy:
     """Copy a file or directory from `payload/<src>` on the stick to `dst`
-    on the car. Directories end with `/`. Overwrites existing files."""
+    on the car. An absolute `src` is a file already on the car. Directories end with `/`."""
 
     src: str
     dst: str
@@ -22,15 +22,18 @@ class Copy:
 
 @dataclass(frozen=True, slots=True)
 class PatchSwf:
-    """CRC-checked whole-file replacement. `file` is the on-car path to
-    replace; `patch` is a path (relative to payload/) to the full replacement
-    file. The shim verifies the car file's CRC32 against `original_crc`
-    (or `fallback_crc` if given) before overwriting. Skips and logs if neither matches."""
+    """CRC-checked whole-file replacement of on-car `file` with payload/`patch`.
+
+    `stock` are the CRCs of Ford's stock file (one per known firmware); only a
+    file with one of them is ever backed up, so revert/uninstall can only bring
+    stock back. `previous` are other accepted sources where no
+    stock backup can exist. This build's own output counts as already patched.
+    Anything else is left alone and logged."""
 
     file: str
     patch: str
-    original_crc: int
-    fallback_crc: int = 0
+    stock: tuple[int, ...]
+    previous: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,7 +57,7 @@ class WriteFile:
 
 @dataclass(frozen=True, slots=True)
 class Registry:
-    """Set a registry value under HKLM. Types:
+    """Set a registry value (default under HKLM). Types:
       - "dword": value is an int.
       - "sz":    value is a string, written as REG_SZ.
       - "multi_sz_bytes": value is a bytes object, written as REG_MULTI_SZ.
@@ -97,14 +100,103 @@ class RemoveFile:
 
 
 @dataclass(frozen=True, slots=True)
-class RevertAll:
-    """Restore every file ever backed up by this pack to its original
-    location, from \\SyncExtendedPack\\sync2hacks\\backup\\."""
+class StopAutoKit:
+    """Stop AutoKit safely. For internal use."""
 
     _nothing: int = 0
 
 
-Action = Union[Copy, PatchSwf, AppEntry, WriteFile, Registry, Rename, RunExe, RemoveFile, RevertAll]
+@dataclass(frozen=True, slots=True)
+class RestoreStock:
+    """Put Ford's stock file back at `file` (stock = any CRC in `crcs`) when the car has a
+    known modification of it. `modified` is any PatchSwf previous/output for the same file,
+    or a backup of it in ours. Only stock backups or files in payload/`stock` are written.
+    Unknown contents are left alone."""
+
+    file: str
+    stock: str
+    crcs: tuple[int, ...]
+    modified: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class RegistryDelete:
+    """Delete value `name` of (default HKLM) `key`, or the whole key (subkeys too) when `name` is empty."""
+
+    key: str
+    name: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class RegistryReplace:
+    """Set REG_SZ `name` of (default HKLM) `key` to `new` only while it equals `old`."""
+
+    key: str
+    name: str
+    old: str
+    new: str
+
+
+@dataclass(frozen=True, slots=True)
+class InitSweep:
+    """Delete HKLM\\init LaunchNN/DependNN for every NN not in `keep` whose Launch isn't a ROM program."""
+
+    keep: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseLocks:
+    """Free what holds files to be deleted: end sync2hacks_svc, unload the
+    akbtn.dll driver, deregister and remove SyncExtPack's UpdateService."""
+
+    _nothing: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class FinishUninstall:
+    """Delete \\Sync2Hacks\\ and \\SyncExtendedPack\\. Whatever this uninstall
+    couldn't delete because it was in use is left to sync2hacks_svc: it
+    deletes those at the next boot and is removed itself by the next stick's
+    apply.exe."""
+
+    _nothing: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class RegistryUnlessBrand:
+    """Set REG_SZ `name` of (default HKLM) `key` to `value`, except on a car whose
+    DataManager InboundDiag.VehicleBrand is `brand` (0=Ford, 2=Lincoln)."""
+
+    key: str
+    name: str
+    value: str
+    brand: int
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceDll:
+    """Override service (HKLM\\Services\\<service>\\Dll) with payload/`payload`,
+    a patched copy of ROM module `rom`. Only on the firmware it was made from. The service's
+    own Dll is kept beside it for `ServiceDllRestore`."""
+
+    service: str
+    payload: str
+    rom: str
+    build: str
+    code_crc: int
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceDllRestore:
+    """`service` (every one when empty) override reverted if a `ServiceDll` redirected it."""
+
+    service: str = ""
+
+
+Action = Union[Copy, PatchSwf, AppEntry, WriteFile, Registry, Rename, RunExe, RemoveFile,
+               StopAutoKit, RestoreStock, RegistryDelete, RegistryReplace,
+               InitSweep, ReleaseLocks, FinishUninstall, RegistryUnlessBrand, ServiceDll,
+               ServiceDllRestore]
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +209,17 @@ class Unit:
     hidden: bool = False
     actions: tuple[Action, ...] = ()
     reboot: bool = True
+    # Ticking it unticks and locks every other unit
+    exclusive: bool = False
+    # Radio group
+    group: str = ""
+    # Members of another group that pick this one
+    follow: tuple[str, ...] = ()
+    # Ticking this in the chooser unticks these, and ticking one of them unticks this
+    conflicts: tuple[str, ...] = ()
+    # Undone on top of what the build derives from `actions` when an update
+    # unticks this unit: state it leaves outside its actions (e.g. registry config)
+    revert_extra: tuple[Action, ...] = ()
 
 
 REGISTRY: dict[str, Unit] = {}

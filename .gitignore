@@ -1,4 +1,5 @@
 __pycache__/
+*.egg-info/
 *.pyc
 .venv/
 .vscode/
@@ -13,7 +14,11 @@ __pycache__/
 # CE build byproducts (collected into apps/ by build.sh)
 payloads/boot_shim/boot_shim.dll
 payloads/chooser/chooser.exe
+payloads/apply/apply.exe
 payloads/sync2hacks_svc/sync2hacks_svc.exe
+sources/base_apps_list/runner/AppRunner.exe
+sources/base_apps_list/plugin/*.dll
+sources/install_entry/S2HInstall.dll
 sources/autokit-turbo/*/akboost.dll
 sources/autokit-turbo/*/akbtn.dll
 sources/autokit-turbo/*/akstart.exe
@@ -32,4 +37,4 @@ sources/autokit-turbo/*/uirun.exe
 
 # Big external binaries
 *.rar
-tools/
+/tools/

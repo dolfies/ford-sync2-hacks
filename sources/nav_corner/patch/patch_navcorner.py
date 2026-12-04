@@ -135,7 +135,7 @@ def find_function(body, start, end, name):
     return hits
 
 
-def main(src, dst, plugin='MirrorLinkPlugin'):
+def main(src, dst, plugin='S2HCarAuto'):
     raw = open(src, 'rb').read()
     sig, ver = raw[:3], raw[3]
     if sig == b'CWS':
