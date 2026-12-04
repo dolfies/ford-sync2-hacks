@@ -2,6 +2,8 @@
  * Phone audio out: jitter-buffered streams, mixed into one output on wave
  * device 7 (which only takes one open stream). Every input rate is resampled
  * to 48 kHz stereo by linear interpolation and summed in the feeder thread.
+ * During a call the output is 8 kHz mono instead, the only format SYNC's echo
+ * canceller takes, so the far end doesn't hear itself from the speakers.
  *
  * The ring holds a target delay; wireless AA burst-delivers after 0.3-2 s
  * gaps, so playing as it arrives would run the device dry and let the delay
@@ -11,6 +13,7 @@
  * calls.
  */
 #include <windows.h>
+#include "akt_aec.h"
 
 void akb_say(const char *fmt, ...);
 int WINAPI CeGetThreadPriority(HANDLE);
@@ -22,7 +25,7 @@ typedef MMRESULT (*t_wo_open)(HWAVEOUT *, UINT, const WAVEFORMATEX *, DWORD, DWO
 
 #define AQ_OUT_RATE 48000     /* SYNC's audio hardware rate */
 #define AQ_CHUNK_MS 20
-#define AQ_CHUNK (AQ_OUT_RATE * AQ_CHUNK_MS / 1000) /* output frames per device buffer */
+#define AQ_CHUNK (AQ_OUT_RATE * AQ_CHUNK_MS / 1000) /* output frames per device buffer, at most */
 #define AQ_NBUF 5             /* device buffers: 100 ms queued in the driver */
 #define AQ_MAX 8              /* streams */
 #define AQ_TARGET_MS 300      /* delay held in the ring, at least */
@@ -62,7 +65,7 @@ typedef struct {
     BYTE carry[4];              /* a frame split between two aq_push calls */
     DWORD ncarry;
     DWORD rate, ch, bpf;
-    DWORD step0;                /* input frames per output frame (16.16) */
+    DWORD step0, out_rate;      /* input frames per output frame (16.16) at output rate out_rate */
     short *ring;
     DWORD cap, rd, wr, level;   /* input frames */
     DWORD frac, avg;            /* position between frames (16.16); smoothed level (frames << 4) */
@@ -89,6 +92,10 @@ typedef struct {
 static struct {
     HWAVEOUT h;
     UINT dev;
+    BOOL up;                    /* feeder running; it alone opens and closes h from then on */
+    DWORD rate, ch, chunk;      /* chunk: frames per device buffer */
+    BOOL call, aec;
+    DWORD fail_at;
     WAVEHDR hdr[AQ_NBUF];
     BOOL queued[AQ_NBUF];
     int next;
@@ -106,7 +113,7 @@ static DWORD g_extra_ms, g_calm_at; /* adaptive part of the delay */
 static DWORD g_dip_ms = 0xFFFFFFFF;  /* least buffered on gap-resume since g_calm_at */
 static DWORD g_stall_at;             /* last stall */
 static t_wo_hdr o_write, o_prepare, o_unprepare;
-static t_wo_h o_close;
+static t_wo_h o_close, o_reset;
 static t_wo_open o_open;
 static BOOL g_aq_ok;
 
@@ -126,13 +133,14 @@ static void aq_logline(AqStream *s, const char *what, DWORD v)
                 s->last_tgt * 1000 / s->rate);
 }
 
-static BOOL in_call(void)
+/* 0 idle, 1 ringing, 2 in a call */
+static DWORD call_state(void)
 {
     typedef DWORD (*t_cs)(void);
     static t_cs fn;
     if (!fn)
         fn = (t_cs)(void *)GetProcAddressW(GetModuleHandleW(L"libBoxUSB.dll"), L"akb_call_state");
-    return fn && fn() != 0;
+    return fn ? fn() : 0;
 }
 
 /* Channel c at ring frame pos + frac (16.16). */
@@ -153,9 +161,13 @@ static void aq_advance(AqStream *s, DWORD n)
     s->level -= n;
 }
 
-/* Mono goes to both sides. */
+/* Mono goes to both sides; a mono output gets both. */
 static __inline void aq_mix(const AqStream *s, long *m, const long *v)
 {
+    if (g_out.ch == 1) {
+        m[0] += (v[0] + v[s->ch - 1]) >> 1;
+        return;
+    }
     m[0] += v[0];
     m[1] += v[s->ch - 1];
 }
@@ -168,7 +180,7 @@ static void aq_quiet(AqStream *s, long *mix, DWORD n)
     for (i = 0; i < n && s->fo; i++, s->fo--) {
         for (c = 0; c < s->ch; c++)
             v[c] = s->last[c] * s->fo / AQ_FADE;
-        aq_mix(s, mix + i * 2, v);
+        aq_mix(s, mix + i * g_out.ch, v);
     }
 }
 
@@ -207,10 +219,16 @@ static DWORD aq_stalled(AqStream *s, BOOL call, BOOL late, DWORD now)
 /* n output frames of the stream, added to mix. Caller holds cs. */
 static void aq_render(AqStream *s, long *mix, DWORD n)
 {
-    BOOL call = in_call(), utter = s->prompt && !call;
-    DWORD ms = s->rate / 1000, i, c, k, tgt, low, now = GetTickCount(), step = s->step0;
+    BOOL call = call_state() != 0, utter = s->prompt && !call;
+    DWORD ms = s->rate / 1000, i, c, k, tgt, low, now = GetTickCount(), step;
     long err, v[2];
     BOOL shrink;
+
+    if (s->out_rate != g_out.rate) {
+        s->out_rate = g_out.rate;
+        s->step0 = (DWORD)(((unsigned __int64)s->rate << 16) / g_out.rate);
+    }
+    step = s->step0;
 
     if (g_extra_ms && now - g_calm_at >= AQ_CALM_MS) {
         if (g_dip_ms >= AQ_SPARE_MS) {
@@ -309,7 +327,7 @@ static void aq_render(AqStream *s, long *mix, DWORD n)
                 v[c] = (v[c] * s->boost) >> 8;
             s->last[c] = v[c];
         }
-        aq_mix(s, mix + i * 2, v);
+        aq_mix(s, mix + i * g_out.ch, v);
         if (s->xfi < s->xfn) {
             s->xfi++;
             s->xfrac += step;
@@ -332,7 +350,7 @@ static void aq_render(AqStream *s, long *mix, DWORD n)
         s->resume = TRUE;
         s->dry_at = now;
         s->gap = s->refill_at = 0;
-        aq_quiet(s, mix + i * 2, n - i);
+        aq_quiet(s, mix + i * g_out.ch, n - i);
         if (!utter) {
             s->st_under++;
             aq_logline(s, "ran dry; rebuffering", tgt / ms);
@@ -355,22 +373,126 @@ static BOOL aq_idle(const AqStream *s)
            GetTickCount() - s->last_data > AQ_IDLE_MS;
 }
 
-/* Audio that arrives while SYNC isn't playing the device would play late once
-   it does (run s2h_try8: 2-3 s of it on every return to AutoKit, then skipped). */
-static void aq_stuck(int n)
+static BOOL aq_load(void)
+{
+    HMODULE c;
+    if (g_aq_ok)
+        return TRUE;
+    c = GetModuleHandleW(L"coredll.dll");
+    o_write = (t_wo_hdr)(void *)GetProcAddressW(c, L"waveOutWrite");
+    o_prepare = (t_wo_hdr)(void *)GetProcAddressW(c, L"waveOutPrepareHeader");
+    o_unprepare = (t_wo_hdr)(void *)GetProcAddressW(c, L"waveOutUnprepareHeader");
+    o_close = (t_wo_h)(void *)GetProcAddressW(c, L"waveOutClose");
+    o_reset = (t_wo_h)(void *)GetProcAddressW(c, L"waveOutReset");
+    o_open = (t_wo_open)(void *)GetProcAddressW(c, L"waveOutOpen");
+    g_aq_ok = o_write && o_prepare && o_unprepare && o_close && o_reset && o_open;
+    return g_aq_ok;
+}
+
+/* Stereo at 48 kHz, mono below. */
+static BOOL aq_out_start(DWORD rate)
+{
+    WAVEFORMATEX f;
+    HWAVEOUT h;
+    MMRESULT r;
+    DWORD ch = rate == AQ_OUT_RATE ? 2 : 1, chunk = rate * AQ_CHUNK_MS / 1000;
+    int i;
+
+    memset(&f, 0, sizeof(f));
+    f.wFormatTag = WAVE_FORMAT_PCM;
+    f.nChannels = (WORD)ch;
+    f.nSamplesPerSec = rate;
+    f.wBitsPerSample = 16;
+    f.nBlockAlign = (WORD)(ch * 2);
+    f.nAvgBytesPerSec = rate * ch * 2;
+    if ((r = o_open(&h, g_out.dev, &f, (DWORD)g_out.ev, 0, CALLBACK_EVENT)) != MMSYSERR_NOERROR) {
+        akb_say("audio: waveOutOpen device %u (%lu Hz, %lu ch) failed (%u)", g_out.dev, rate, ch, r);
+        return FALSE;
+    }
+    for (i = 0; i < AQ_NBUF; i++) {
+        memset(&g_out.hdr[i], 0, sizeof(WAVEHDR));
+        g_out.hdr[i].lpData = (char *)(g_out.buf + i * AQ_CHUNK * 2);
+        g_out.hdr[i].dwBufferLength = chunk * ch * 2;
+        g_out.queued[i] = FALSE;
+        if (o_prepare(h, &g_out.hdr[i], sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
+            akb_say("audio: waveOutPrepareHeader failed");
+            while (i-- > 0)
+                o_unprepare(h, &g_out.hdr[i], sizeof(WAVEHDR));
+            o_close(h);
+            return FALSE;
+        }
+    }
+    g_out.next = 0;
+    g_out.rate = rate;
+    g_out.ch = ch;
+    g_out.chunk = chunk;
+    g_out.moved_at = GetTickCount();
+    g_out.h = h;
+    return TRUE;
+}
+
+static void aq_out_close(void)
+{
+    int i;
+    if (g_out.aec)
+        akt_aec(g_out.dev, AKT_AEC_OUT, FALSE);
+    g_out.aec = FALSE;
+    o_reset(g_out.h);
+    for (i = 0; i < AQ_NBUF; i++)
+        o_unprepare(g_out.h, &g_out.hdr[i], sizeof(WAVEHDR));
+    o_close(g_out.h);
+    g_out.h = NULL;
+}
+
+/* Every stream buffers to its target again, as at its start (not a stall). */
+static void aq_rebuffer(int n, BOOL drop)
 {
     int k;
-    if (!g_out.stuck)
-        akb_say("audio: SYNC stopped playing the output; phone audio dropped until it plays again");
-    g_out.stuck = TRUE;
     for (k = 0; k < n; k++) {
         AqStream *s = g_st[k];
         EnterCriticalSection(&s->cs);
-        aq_advance(s, s->level);
+        if (drop)
+            aq_advance(s, s->level);
         s->playing = s->resume = FALSE;
         s->fo = 0;
         LeaveCriticalSection(&s->cs);
     }
+}
+
+/* Feeder thread: reopens the output when a call starts or ends. The empty
+   device queue is refilled with silence while the streams rebuffer; filled
+   from the rings it would run them dry. */
+static void aq_out_call(BOOL call)
+{
+    DWORD now = GetTickCount();
+    MMRESULT r;
+
+    if (g_out.h ? call == g_out.call : now - g_out.fail_at < 2000)
+        return;
+    g_out.call = call;
+    if (g_out.h)
+        aq_out_close();
+    if (call && aq_out_start(AKT_AEC_RATE)) {
+        r = akt_aec(g_out.dev, AKT_AEC_OUT, TRUE);
+        g_out.aec = r == MMSYSERR_NOERROR;
+        akb_say("audio: call: output at 8 kHz mono, SYNC echo canceller %s (%u)", g_out.aec ? "on" : "refused", r);
+    } else if (aq_out_start(AQ_OUT_RATE)) {
+        akb_say("audio: output at 48 kHz stereo");
+    } else {
+        g_out.fail_at = now;
+        return;
+    }
+    aq_rebuffer(g_nst, FALSE);
+}
+
+/* Audio that arrives while SYNC isn't playing the device would play late once
+   it does (run s2h_try8: 2-3 s of it on every return to AutoKit, then skipped). */
+static void aq_stuck(int n)
+{
+    if (!g_out.stuck)
+        akb_say("audio: SYNC stopped playing the output; phone audio dropped until it plays again");
+    g_out.stuck = TRUE;
+    aq_rebuffer(n, TRUE);
 }
 
 /* Returns how many device buffers are still queued (0 = device is idle). */
@@ -379,6 +501,9 @@ static int aq_feed(void)
     int i, j, k, n = g_nst, played = 0, queued = 0, unused = 0;
     DWORD now = GetTickCount();
 
+    aq_out_call(call_state() == 2);
+    if (!g_out.h)
+        return 0;
     for (i = 0; i < AQ_NBUF; i++) {
         if (!g_out.queued[i])
             unused++;
@@ -401,12 +526,12 @@ static int aq_feed(void)
         BOOL any = FALSE;
         if (g_out.queued[g_out.next] && !(h->dwFlags & WHDR_DONE))
             break;
-        memset(g_out.mix, 0, sizeof(g_out.mix));
+        memset(g_out.mix, 0, g_out.chunk * g_out.ch * sizeof(long));
         for (k = 0; k < n; k++) {
             AqStream *s = g_st[k];
             EnterCriticalSection(&s->cs);
             if (!aq_idle(s)) {
-                aq_render(s, g_out.mix, AQ_CHUNK);
+                aq_render(s, g_out.mix, g_out.chunk);
                 any = TRUE;
             }
             LeaveCriticalSection(&s->cs);
@@ -415,7 +540,7 @@ static int aq_feed(void)
             g_out.queued[g_out.next] = FALSE;
             break;
         }
-        for (j = 0; j < AQ_CHUNK * 2; j++) {
+        for (j = 0; j < (int)(g_out.chunk * g_out.ch); j++) {
             long v = g_out.mix[j];
             if (v > 32767 || v < -32768) {
                 v = v > 0 ? 32767 : -32768;
@@ -444,30 +569,12 @@ static DWORD WINAPI aq_feeder(LPVOID arg)
     return 0;
 }
 
-static BOOL aq_load(void)
-{
-    HMODULE c;
-    if (g_aq_ok)
-        return TRUE;
-    c = GetModuleHandleW(L"coredll.dll");
-    o_write = (t_wo_hdr)(void *)GetProcAddressW(c, L"waveOutWrite");
-    o_prepare = (t_wo_hdr)(void *)GetProcAddressW(c, L"waveOutPrepareHeader");
-    o_unprepare = (t_wo_hdr)(void *)GetProcAddressW(c, L"waveOutUnprepareHeader");
-    o_close = (t_wo_h)(void *)GetProcAddressW(c, L"waveOutClose");
-    o_open = (t_wo_open)(void *)GetProcAddressW(c, L"waveOutOpen");
-    g_aq_ok = o_write && o_prepare && o_unprepare && o_close && o_open;
-    return g_aq_ok;
-}
-
 static BOOL aq_out_open(UINT dev)
 {
-    WAVEFORMATEX f;
-    HWAVEOUT h;
     HANDLE th;
-    MMRESULT r;
-    int i, prio;
+    int prio;
 
-    if (g_out.h)
+    if (g_out.up)
         return TRUE;
     if (!aq_load())
         return FALSE;
@@ -477,40 +584,20 @@ static BOOL aq_out_open(UINT dev)
         g_out.buf = malloc(AQ_NBUF * AQ_CHUNK * 4);
     if (!g_out.ev || !g_out.buf)
         return FALSE;
-    memset(&f, 0, sizeof(f));
-    f.wFormatTag = WAVE_FORMAT_PCM;
-    f.nChannels = 2;
-    f.nSamplesPerSec = AQ_OUT_RATE;
-    f.wBitsPerSample = 16;
-    f.nBlockAlign = 4;
-    f.nAvgBytesPerSec = AQ_OUT_RATE * 4;
-    if ((r = o_open(&h, dev, &f, (DWORD)g_out.ev, 0, CALLBACK_EVENT)) != MMSYSERR_NOERROR) {
-        akb_say("audio: waveOutOpen device %u (48 kHz stereo) failed (%u)", dev, r);
+    g_out.dev = dev;
+    if (!aq_out_start(AQ_OUT_RATE))
         return FALSE;
-    }
-    for (i = 0; i < AQ_NBUF; i++) {
-        memset(&g_out.hdr[i], 0, sizeof(WAVEHDR));
-        g_out.hdr[i].lpData = (char *)(g_out.buf + i * AQ_CHUNK * 2);
-        g_out.hdr[i].dwBufferLength = AQ_CHUNK * 4;
-        if (o_prepare(h, &g_out.hdr[i], sizeof(WAVEHDR)) != MMSYSERR_NOERROR)
-            break;
-    }
-    g_out.moved_at = GetTickCount();
-    g_out.h = h; /* before the feeder runs */
-    if (i < AQ_NBUF || !(th = CreateThread(NULL, 0, aq_feeder, NULL, CREATE_SUSPENDED, NULL))) {
+    if (!(th = CreateThread(NULL, 0, aq_feeder, NULL, CREATE_SUSPENDED, NULL))) {
         akb_say("audio: output setup failed");
-        while (i-- > 0)
-            o_unprepare(h, &g_out.hdr[i], sizeof(WAVEHDR));
-        o_close(h);
-        g_out.h = NULL;
+        aq_out_close();
         return FALSE;
     }
     if (!CeSetThreadPriority(th, AQ_FEED_PRIO))
         CeSetThreadPriority(th, 248);
     prio = CeGetThreadPriority(th);
+    g_out.up = TRUE;
     ResumeThread(th);
     CloseHandle(th);
-    g_out.dev = dev;
     akb_say("audio: output on wave device %u at 48000 Hz stereo; every phone stream is mixed into it (feeder prio %d)",
             dev, prio);
     return TRUE;
@@ -529,7 +616,6 @@ void *aq_open_device(UINT dev, const WAVEFORMATEX *f, const char *name, int boos
     s->rate = f->nSamplesPerSec;
     s->ch = f->nChannels;
     s->bpf = s->ch * 2;
-    s->step0 = (DWORD)(((unsigned __int64)s->rate << 16) / AQ_OUT_RATE);
     s->cap = s->rate * AQ_RING_MS / 1000;
     s->gain = s->gain_target = AQ_UNITY;
     s->boost = boost_q8 > 0 ? boost_q8 : 256;

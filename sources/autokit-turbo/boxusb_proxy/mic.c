@@ -18,12 +18,16 @@
  * loop drops buffers identical to the last one and measures the real rate
  * over the first 500 ms, resampling to the dongle's format if needed.
  *
+ * Calls (8 kHz mono) go through SYNC's echo canceller (akt_aec.h); akboost
+ * plays the call through it as the reference.
+ *
  * Files: "boxmic" = leave AutoKit's Command 15 alone; "micdev" = pin to one
  * wave input line (routed to Dov if that line is Dov, else Vr).
  */
 #include <windows.h>
 #include <stdio.h>
 #include "akdiag.h"
+#include "akt_aec.h"
 
 #define MIC_BUFS 10
 #define MIC_MS 40
@@ -190,7 +194,24 @@ static BOOL try_path(const MicPath *p, const WAVEFORMATEX *wf, WAVEHDR *hdr, BYT
     return FALSE;
 }
 
-/* ---- capture -> upload ------------------------------------------------- */
+/* Capture restarts so the rate probe only sees cancelled audio. */
+static BOOL mic_aec(HWAVEIN hw, UINT line, WAVEHDR *hdr)
+{
+    MMRESULT r = akt_aec(line, AKT_AEC_IN, TRUE);
+    int i;
+
+    mic_say("mic: line %u: SYNC echo canceller %s (%u)", line, r == MMSYSERR_NOERROR ? "on" : "refused", r);
+    if (r != MMSYSERR_NOERROR)
+        return FALSE;
+    waveInReset(hw);
+    for (i = 0; i < MIC_BUFS; i++) {
+        hdr[i].dwFlags &= ~WHDR_DONE;
+        hdr[i].dwBytesRecorded = 0;
+        waveInAddBuffer(hw, &hdr[i], sizeof(hdr[i]));
+    }
+    waveInStart(hw);
+    return TRUE;
+}
 
 typedef struct {
     DWORD raw, dups, sent, add_err;
@@ -392,7 +413,7 @@ static BOOL mic_session(void)
     static Conv cv;
     MicStats st;
     WORD ch;
-    BOOL ok = FALSE;
+    BOOL ok = FALSE, aec = FALSE;
     const char *why = "dongle sent stop (Command 2)";
 
     dectype_format(dt, &rate, &ch);
@@ -428,6 +449,8 @@ static BOOL mic_session(void)
     ok = TRUE;
     cv.out_rate = rate;
     cv.out_ch = ch;
+    if (rate == AKT_AEC_RATE && ch == 1)
+        aec = mic_aec(hw, paths[used].line, hdr);
     while (g_mic_want) {
         DWORD now;
         Sleep(10);
@@ -475,6 +498,8 @@ static BOOL mic_session(void)
         decide_format(&cv, &st, dt, &sent);
     flush_out(&cv, dt, &sent, TRUE);
 out:
+    if (aec)
+        akt_aec(paths[used].line, AKT_AEC_IN, FALSE);
     if (hw) {
         waveInReset(hw);
         for (i = 0; i < MIC_BUFS; i++)
