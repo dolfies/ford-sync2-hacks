@@ -772,41 +772,6 @@ static DWORD WINAPI power_thread(LPVOID arg)
     return 0;
 }
 
-/* With AutoKit hidden for VF_RELEASE_MS during a session, tell the dongle to
-   release video focus (Command 501, as the official app does) so the phone
-   stops streaming ~30 fps that AutoKit only drops - read at priority 249,
-   above Ford's UI thread. Back in front: request it again (500) and a
-   keyframe (12). Unconfirmed on the CCPA: see the videofocus: log lines */
-#define VF_RELEASE_MS 5000
-static BOOL g_vf_released;
-static DWORD g_vf_bg_since;
-
-static void video_focus_tick(DWORD now, BOOL front)
-{
-    if (!g_session) {
-        g_vf_released = FALSE; /* phone gone: nothing to give back */
-        g_vf_bg_since = 0;
-        return;
-    }
-    if (front) {
-        g_vf_bg_since = 0;
-        if (g_vf_released) {
-            g_vf_released = FALSE;
-            akb_send_command(500);
-            akb_send_command(12);
-            say("videofocus: AutoKit in front; video focus requested (500) + keyframe", 0);
-        }
-        return;
-    }
-    if (!g_vf_bg_since)
-        g_vf_bg_since = now | 1;
-    else if (!g_vf_released && now - g_vf_bg_since >= VF_RELEASE_MS) {
-        g_vf_released = TRUE;
-        akb_send_command(501);
-        say("videofocus: AutoKit hidden; video focus released (501)", 0);
-    }
-}
-
 #define REV_GRACE_MS 6000
 static DWORD WINAPI conn_thread(LPVOID arg)
 {
@@ -841,7 +806,6 @@ static DWORD WINAPI conn_thread(LPVOID arg)
             route_tick(front);
         if (g_focus)
             call_tick(front);
-        video_focus_tick(now, front);
         if (g_end_release) {
             /* a call's route held with AutoKit in the background */
             g_end_release = FALSE;
