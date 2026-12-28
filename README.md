@@ -62,7 +62,7 @@ These mappings are based off a Ford Escape button layout, but may make less sens
 
 #### Logging
 
-With the `debug_logging` unit installed, AutoKit runs under a logger that writes `akdebug.log` to the root of the USB stick plugged in when AutoKit starts. Any USB port works; a stick plugged in after AutoKit started gets the log so far. Without a stick, the background start at boot isn't logged and a start logs to `\Sync2Hacks\AutoKit\`. SYNC's own debug output (the kernel log, HMI warnings included) goes to `s2hklog.log` next to it. Reinstalling without the unit turns logging off.
+AutoKit's bundled binaries keep their Windows CE debug output and skip writing `hwlog.log`. With the optional `debug_logging` unit installed, the AutoKit wrapper writes `akdebug.log` only to USB. If AutoKit starts through the wrapper without a writable stick, or the stick is removed, it holds up to 256 KiB of pending output in RAM and writes it when USB is available again. AutoKit's background launch at boot skips the wrapper when there is no USB destination. SYNC's own debug output (including HMI warnings) is exported separately to `s2hklog.log` on removable media.
 
 #### Troubleshooting
 

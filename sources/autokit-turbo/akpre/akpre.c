@@ -10,7 +10,7 @@
  * file, a crash or a hang can't delay or block SYNC's start-up.
  */
 #include <windows.h>
-#include "akt_stick.h"
+#include "akdebug_cfg.h"
 
 #define AKDIR L"\\Sync2Hacks\\AutoKit"
 #define RUN_MARGIN_MS 2000 /* after SYNC reports Infotainment */
@@ -49,28 +49,12 @@ static BOOL exists(const WCHAR *p)
 
 static const WCHAR *exe_to_run(void)
 {
-    WCHAR dir[MAX_PATH], stick[MAX_PATH];
-    BYTE raw[2 * MAX_PATH];
-    DWORD got = 0;
-    size_t n;
-    HANDLE h;
+    WCHAR cfg[MAX_PATH], dir[MAX_PATH];
 
     if (!exists(AKDIR L"\\AutoKit_real.exe"))
         return AKDIR L"\\AutoKit.exe";
-    h = CreateFileW(AKDIR L"\\akdebug.cfg", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    if (h != INVALID_HANDLE_VALUE) {
-        ReadFile(h, raw, sizeof(raw) - 2, &got, NULL);
-        CloseHandle(h);
-        if (got >= 4 && raw[1] == 0) {
-            memcpy(dir, raw, got & ~1u);
-            dir[got / 2] = 0;
-            n = wcslen(dir);
-            while (n && (dir[n - 1] == L'\n' || dir[n - 1] == L'\r' || dir[n - 1] == L'\\'))
-                dir[--n] = 0;
-            if (n && (_wcsicmp(dir, L"auto") ? exists(dir) : akt_find_stick(stick)))
-                return AKDIR L"\\AutoKit.exe";
-        }
-    }
+    if (akdebug_read_cfg(AKDIR, cfg) && akdebug_usb_dir(cfg, dir))
+        return AKDIR L"\\AutoKit.exe";
     return AKDIR L"\\AutoKit_real.exe";
 }
 

@@ -5,6 +5,8 @@ platform name is "AT12X0A" or "S5PV210". Everywhere else (SYNC 2 included)
 the UI blends every layer with a table-lookup C fallback. Make it always
 return 1 so the UI loads pixel.dll.
 
+Skip the stock hwlog.log file append while keeping NKDbgPrintfW output.
+
 Usage: python patch_uigear.py Uigeardll2.dll Uigeardll2_patched.dll
 """
 import hashlib
@@ -19,6 +21,7 @@ ORIG_MD5 = "89168da0b4453e6fcba34bb375837f2f"
 CODE = [
     (0x10050744, 0xE92D4010, 0xE3A00001, "push {r4,lr} -> mov r0,#1"),
     (0x10050748, 0xE24DDF92, 0xE1A0F00E, "sub sp,sp,#0x248 -> mov pc,lr"),
+    (0x1005ACF8, 0xE1A0C00D, 0xE1A0F00E, "return before appending hwlog.log"),
 ]
 
 

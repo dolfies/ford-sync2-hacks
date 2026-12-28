@@ -75,8 +75,10 @@ While it is on, libBoxUSB turns on the dongle's own file log (`/etc/log_file` on
 
 | File          | Kind   | Effect                                                                                                                                                                                                                                         |
 | ------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `akdebug.cfg` | text   | Written by the `debug_logging` unit: `auto` (UTF-16), i.e. the log goes to the root of the stick in any port (the one with a `sync2hacks` folder first), and moves there if one is plugged in after AutoKit started; a folder path also works. |
+| `akdebug.cfg` | text   | Written by the `debug_logging` unit: `auto` (UTF-16LE), which writes `akdebug.log` to the root of a mounted USB stick, preferring one with a `sync2hacks` folder. An absolute folder on a recognized USB volume, such as `\USB Disk2\logs`, also works. |
 | `ddhook`      | marker | akdiag also wraps DirectDraw surfaces for per-blit stats. Heavy; off by default.                                                                                                                                                               |
+
+The wrapper recognizes `USB Disk` and its numbered mounts, plus `HCD0 USB Hard Disk`. It checks the mount before opening the log. When the destination is unavailable, the running wrapper buffers up to 256 KiB of pending output in RAM and drops new lines once that buffer fills. It does not open a log on internal flash or on an SD card.
 
 ## Crash recovery
 
