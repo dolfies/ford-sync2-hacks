@@ -56,7 +56,7 @@ static DWORD g_buf_n, g_dropped;
 static HANDLE g_write_ev;
 static void logf_(const char *fmt, ...);
 
-/* Pending lines to the file, now (any thread but the debug loop, or a crash) */
+/* Pending lines to the file, now. Keep this off the live debug event loop. */
 static void flush_log(void)
 {
     WCHAR dir[MAX_PATH], path[MAX_PATH];
@@ -103,13 +103,12 @@ done:
         logf_("*** USB log write failed; up to %lu bytes lost ***\n", lost);
 }
 
-/* Debug loop: hand the write to log_writer */
+/* Keep servicing debug events even if a USB operation stalls or the writer
+   could not start. The final flush is after the debuggee has exited. */
 static void kick_log(void)
 {
     if (g_write_ev)
         SetEvent(g_write_ev);
-    else
-        flush_log();
 }
 
 static DWORD WINAPI log_writer(LPVOID arg)
@@ -771,24 +770,46 @@ static void debug_string(HANDLE proc, DWORD tid, OUTPUT_DEBUG_STRING_INFO *ds)
 
 int WINAPI WinMain(HINSTANCE a, HINSTANCE b, LPWSTR cmd_line, int d)
 {
-    WCHAR exe[MAX_PATH];
+    WCHAR self[MAX_PATH], exe[MAX_PATH];
+    const WCHAR *base, *target;
     PROCESS_INFORMATION pi;
     DEBUG_EVENT de;
     SYSTEMTIME st;
     HANDLE proc = NULL;
     DWORD n, first_chance = 0;
+    int len;
     LPWSTR args = NULL;
     char name[64], s1[80], s2[80];
 
     (void)a; (void)b; (void)d;
+    n = GetModuleFileNameW(NULL, self, MAX_PATH);
+    if (!n || n >= MAX_PATH || !(base = wcsrchr(self, L'\\')))
+        return 1;
+    n = (DWORD)(base - self);
+    memcpy(g_dir, self, n * sizeof(WCHAR));
+    g_dir[n] = 0;
+    len = _snwprintf(exe, MAX_PATH, L"%s\\AutoKit_real.exe", g_dir);
+    if (len < 0 || len >= MAX_PATH)
+        return 1;
+    if (GetFileAttributesW(exe) != INVALID_FILE_ATTRIBUTES) {
+        args = cmd_line;
+    } else {
+        /* An installed wrapper without its real executable is an incomplete
+           install. Falling back to AutoKit.exe would start the wrapper again. */
+        if (!_wcsicmp(base + 1, L"AutoKit.exe")) {
+            OutputDebugStringW(L"akdebug: AutoKit_real.exe missing");
+            return 1;
+        }
+        target = (cmd_line && cmd_line[0]) ? cmd_line : DEFAULT_EXE;
+        if (wcslen(target) >= MAX_PATH || !_wcsicmp(target, self))
+            return 1;
+        wcscpy(exe, target);
+    }
+
     InitializeCriticalSection(&g_log_cs);
     InitializeCriticalSection(&g_file_cs);
-    n = GetModuleFileNameW(NULL, g_dir, MAX_PATH);
-    while (n && g_dir[n - 1] != L'\\')
-        n--;
-    g_dir[n ? n - 1 : 0] = 0;
     if (!akdebug_read_cfg(g_dir, g_cfg))
-        wcscpy(g_cfg, L"auto");
+        g_cfg[0] = 0; /* A missing or unreadable config must not select a different disk. */
     if ((g_write_ev = CreateEventW(NULL, FALSE, FALSE, NULL)) != NULL) {
         HANDLE h = CreateThread(NULL, 0, log_writer, NULL, 0, NULL);
         if (h)
@@ -799,22 +820,16 @@ int WINAPI WinMain(HINSTANCE a, HINSTANCE b, LPWSTR cmd_line, int d)
         }
     }
 
-    _snwprintf(exe, MAX_PATH, L"%s\\AutoKit_real.exe", g_dir);
-    if (GetFileAttributesW(exe) != 0xFFFFFFFF)
-        args = cmd_line;
-    else
-        wcscpy(exe, (cmd_line && cmd_line[0]) ? cmd_line : DEFAULT_EXE);
-
     GetLocalTime(&st);
     logf_("\n\n==================== %04u-%02u-%02u %02u:%02u:%02u akdebug session ====================\n",
           st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
     logf_("--- launching %ls %ls (system report follows)\n", exe, args ? args : L"");
-    flush_log();
     if (!CreateProcessW(exe, args, NULL, NULL, FALSE, DEBUG_ONLY_THIS_PROCESS, NULL, NULL, NULL, &pi)) {
         logf_("CreateProcess failed %lu\n", GetLastError());
         close_log();
         return 1;
     }
+    kick_log();
     g_pid = pi.dwProcessId;
     /* A thread that emits a debug string waits until we handle it; stay
        above AutoKit's threads (its highest is ABOVE_NORMAL) so that is quick */
@@ -894,12 +909,13 @@ int WINAPI WinMain(HINSTANCE a, HINSTANCE b, LPWSTR cmd_line, int d)
                     dump_words(proc, "stack", ctx.Sp, 0, 32);
                 }
             }
-            flush_log();
+            kick_log();
             break;
         }
         case EXIT_PROCESS_DEBUG_EVENT:
             report();
             logf_("exit code %08lx\n", de.u.ExitProcess.dwExitCode);
+            ContinueDebugEvent(de.dwProcessId, de.dwThreadId, DBG_CONTINUE);
             close_log();
             return 0;
         }
