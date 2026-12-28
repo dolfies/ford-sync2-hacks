@@ -291,7 +291,12 @@ void shim_run_once(void)
     }
 
     retire_reconfig();
-    sc_run();
+    if (!sc_run()) {
+        chooser_end();
+        if (g_log != INVALID_HANDLE_VALUE) CloseHandle(g_log);
+        g_log = INVALID_HANDLE_VALUE;
+        return;
+    }
     if (!g_uninstalled) {
         install_persistence();
         mark_installed();

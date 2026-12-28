@@ -253,21 +253,35 @@ static void write_installed(void)
 }
 
 /* Reverts first, so a file or value a reverted unit shares with a kept one is put back by the apply */
-void sc_run(void)
+BOOL sc_run(void)
 {
     char *buf;
     DWORD size;
     int i, nrev = 0;
     load_prev();
-    if (read_file_text(MANIFEST_TXT, &buf, &size)) {
-        pick_exclusive(buf, size);
-        plan_units(buf, size);
-        free(buf);
+    if (!read_file_text(MANIFEST_TXT, &buf, &size)) {
+        sc_logw(L"update: cannot read manifest.txt");
+        return FALSE;
     }
+    pick_exclusive(buf, size);
+    plan_units(buf, size);
+    free(buf);
     for (i = 0; i < g_nplan; i++)
         nrev += reverting(g_plan[i].name);
     plan_skips(nrev);
     progress_total();
+    for (i = 0; i < g_nplan; i++) {
+        PlanUnit *u = &g_plan[i];
+        if (strcmp(u->name, "autokit") && strcmp(u->name, "debug_logging"))
+            continue;
+        if ((applying(u->name) && !u->skip) || reverting(u->name)) {
+            if (!backup_autokit()) {
+                sc_logw(L"update cancelled: AutoKit backup failed");
+                return FALSE;
+            }
+            break;
+        }
+    }
     if (nrev) {
         sc_logw(L"update: %d unticked unit(s) to revert", nrev);
         stop_autokit();
@@ -281,4 +295,5 @@ void sc_run(void)
         g_prog->done = g_prog->total;
         wcscpy((WCHAR *)g_prog->what, L"Finishing");
     }
+    return TRUE;
 }

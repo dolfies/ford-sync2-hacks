@@ -80,6 +80,8 @@ While it is on, libBoxUSB turns on the dongle's own file log (`/etc/log_file` on
 
 The wrapper recognizes `USB Disk` and its numbered mounts, plus `HCD0 USB Hard Disk`. It checks the mount before opening the log. A missing or unreadable config leaves disk logging disabled. When a configured destination is unavailable, the running wrapper buffers up to 256 KiB of pending output in RAM and drops new lines once that buffer fills. It does not open a log on internal flash or on an SD card.
 
+Before a normal update replaces or removes Car Auto, including a change to its debug unit, the installer saves the affected AutoKit binaries and `akdebug.cfg` in `\Sync2Hacks\backup\Sync2Hacks\AutoKit\`. It keeps the first completed backup and stops the update if it can't finish the backup. The backup excludes logs and other AutoKit settings. A full uninstall removes it along with `\Sync2Hacks\`.
+
 ## Crash recovery
 
 `akbtn_loading` is written just before loading the kernel driver, deleted after. It only survives if the load took SYNC down, so on the next boot akboost sees it and refuses to retry.
