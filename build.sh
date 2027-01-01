@@ -60,8 +60,7 @@ cp $VEN/autokit-stock/pixel_neon.dll "$AT"/
 cp $VEN/autokit-stock/screenconfig   "$AT"/
 cp $PLUG/S2HCarAuto.dll              $AKR/windows/
 
-for f in PALinterface2.dll Thread2.dll Communicatedll2.dll PAL2.dll libFreetypeFont2.dll \
-         d0.dll ceusbbox.dll ceusbkwrapper.dll box.reg lang useboxmic carkit.ver; do
+for f in Communicatedll2.dll d0.dll ceusbbox.dll ceusbkwrapper.dll box.reg lang useboxmic carkit.ver; do
     cp $VEN/autokit-stock/$f "$AT"/
 done
 
@@ -78,6 +77,7 @@ cp $AKT/boxusb_proxy/libBoxUSB.dll "$AT"/
 echo "==== patching autokit stock binaries ===="
 python3 $AKT/patch/patch_autokit.py $VEN/autokit-stock/AutoKit.exe     "$AT"/AutoKit.exe
 python3 $AKT/patch/patch_uigear.py  $VEN/autokit-stock/Uigeardll2.dll  "$AT"/Uigeardll2.dll
+python3 $AKT/patch/patch_hwlog.py   $VEN/autokit-stock "$AT"
 python3 $AKT/patch/patch_lang.py    $VEN/autokit-stock/lang.zip        "$AT"/lang.zip
 python3 $AKT/patch/patch_script.py  $VEN/autokit-stock/TerminalX11.script "$AT"/TerminalX11.script
 

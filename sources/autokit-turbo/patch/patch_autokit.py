@@ -16,6 +16,8 @@
    loop now writes it before every Open, like Android AutoKit.
 5. Start-up: once the USB driver reports the dongle ("box_plugin"), AutoKit
    waited a fixed 1 s before opening the link; now 100 ms.
+6. Skip the hwlog.log file append. The callers still emit NKDbgPrintfW
+   messages before calling the file writer.
 
 Usage: python patch_autokit.py AutoKit.exe AutoKit_patched.exe
 """
@@ -56,6 +58,8 @@ CODE = [
      bl(0x25A0C, 0x241BC) & 0x0FFFFFFF | 0x10000000, "blne send_open -> blne set_android_work_mode+open"),
     # sub_20148 box plug-in worker
     (0x2015C, 0xE3A01FFA, 0xE3A01064, "mov r1,#1000 -> mov r1,#100 (plug-in debounce)"),
+    # File-only writer, shared by both diagnostic formatters.
+    (0x39118, 0xE1A0C00D, 0xE1A0F00E, "return before appending hwlog.log"),
 ]
 # Sanity anchors that must be unchanged for the above to be valid
 ANCHORS = [

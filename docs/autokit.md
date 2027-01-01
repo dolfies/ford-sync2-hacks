@@ -75,8 +75,14 @@ While it is on, libBoxUSB turns on the dongle's own file log (`/etc/log_file` on
 
 | File          | Kind   | Effect                                                                                                                                                                                                                                         |
 | ------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `akdebug.cfg` | text   | Written by the `debug_logging` unit: `auto` (UTF-16), i.e. the log goes to the root of the stick in any port (the one with a `sync2hacks` folder first), and moves there if one is plugged in after AutoKit started; a folder path also works. |
+| `akdebug.cfg` | text   | Written by the `debug_logging` unit: `auto` (UTF-16LE), which writes `akdebug.log` to the root of a mounted USB stick, preferring one with a `sync2hacks` folder. An absolute folder on a recognized USB volume, such as `\USB Disk2\logs`, also works. |
 | `ddhook`      | marker | akdiag also wraps DirectDraw surfaces for per-blit stats. Heavy; off by default.                                                                                                                                                               |
+
+The wrapper recognizes `USB Disk` and its numbered mounts, plus `HCD0 USB Hard Disk`. It checks the mount before opening the log. The generic `Hard Disk` name also used by the installer is deliberately excluded: its name alone does not identify a USB device, so even a USB stick mounted under that name is ineligible for `akdebug.log`. A missing or unreadable config leaves disk logging disabled. When a configured destination is unavailable, the running wrapper keeps up to 256 KiB of the most recent pending output in RAM and discards older lines when the buffer fills. It does not open a log on internal flash or on an SD card.
+
+Before a normal update replaces Car Auto or overlays its debug files, the installer checks available space and saves up to ten affected AutoKit files, including `akdebug.cfg`, in `\Sync2Hacks\backup\Sync2Hacks\AutoKit\`. It keeps the first completed snapshot and sets any incomplete snapshot aside as `AutoKit.incomplete` (with a numbered suffix if needed). If the backup fails, the installer cancels the update and shows an error on screen. Removing Car Auto doesn't require a backup.
+
+This snapshot **cannot roll back a working installation**. It excludes other components such as `akboost.dll`, `libBoxUSB.dll` and `rc.dll`, as well as logs and other settings. Copying these files over a newer installation can mix incompatible versions. A full uninstall removes the snapshot along with `\Sync2Hacks\`.
 
 ## Crash recovery
 

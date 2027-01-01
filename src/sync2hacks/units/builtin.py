@@ -221,8 +221,8 @@ debug_logging = register(
         name="debug_logging",
         title="Debug logging ON",
         description=(
-            "AutoKit's log (akdebug.log) and SYNC's debug output (s2hklog.log) go to the "
-            "root of the USB stick. Incompatible with the errors-only log tweak."
+            "AutoKit's log (akdebug.log) goes to USB only. SYNC's debug output (s2hklog.log) "
+            "goes to removable media. Incompatible with the errors-only log tweak."
         ),
         default=False,
         depends=("autokit",),
