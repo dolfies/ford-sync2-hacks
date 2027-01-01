@@ -253,6 +253,7 @@ void shim_reboot(void)
 void shim_run_once(void)
 {
     DWORD rc;
+    ScRunResult result;
 
     if (!g_stick[0] && !shim_find_stick(NULL)) {
         OutputDebugStringW(L"sync2hacks: no stick with sync2hacks\\manifest.txt");
@@ -291,10 +292,14 @@ void shim_run_once(void)
     }
 
     retire_reconfig();
-    if (!sc_run()) {
+    result = sc_run();
+    if (result != SC_RUN_OK) {
         chooser_end();
         if (g_log != INVALID_HANDLE_VALUE) CloseHandle(g_log);
         g_log = INVALID_HANDLE_VALUE;
+        if (result == SC_RUN_BACKUP_FAILED)
+            MessageBoxW(NULL, L"Update cancelled: could not back up Car Auto.\nSee install.log on the USB stick.",
+                        L"SYNC 2 Hacks", MB_OK | MB_ICONEXCLAMATION | MB_TOPMOST | MB_SETFOREGROUND);
         return;
     }
     if (!g_uninstalled) {

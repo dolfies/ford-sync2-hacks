@@ -142,6 +142,7 @@ static const char *prev_version(const char *name)
 static void plan_skips(int nrev)
 {
     int i, more = 1;
+    BOOL debug_revert = reverting("debug_logging");
     char tok[32], *p, *c;
     PlanUnit *u, *d;
     for (i = 0; i < g_nplan; i++) {
@@ -168,8 +169,15 @@ static void plan_skips(int nrev)
         }
     }
     for (i = 0; i < g_nplan; i++) {
+        BOOL replay = nrev != 0;
         u = &g_plan[i];
-        u->skip = !nrev && applying(u->name) && !u->dirty && (u->has_rev || u->group[0]);
+        /* Only the debug overlay's revert removes files that Car Auto needs
+           to put back. Unrelated reverts shouldn't rewrite the AutoKit folder. */
+        if (!strcmp(u->name, "autokit"))
+            replay = debug_revert;
+        else if (!strcmp(u->name, "debug_logging"))
+            replay = FALSE;
+        u->skip = !replay && applying(u->name) && !u->dirty && (u->has_rev || u->group[0]);
         if (u->skip)
             sc_logw(L"unchanged since the last install: %hs", u->name);
     }
@@ -253,7 +261,7 @@ static void write_installed(void)
 }
 
 /* Reverts first, so a file or value a reverted unit shares with a kept one is put back by the apply */
-BOOL sc_run(void)
+ScRunResult sc_run(void)
 {
     char *buf;
     DWORD size;
@@ -261,7 +269,7 @@ BOOL sc_run(void)
     load_prev();
     if (!read_file_text(MANIFEST_TXT, &buf, &size)) {
         sc_logw(L"update: cannot read manifest.txt");
-        return FALSE;
+        return SC_RUN_FAILED;
     }
     pick_exclusive(buf, size);
     plan_units(buf, size);
@@ -274,10 +282,10 @@ BOOL sc_run(void)
         PlanUnit *u = &g_plan[i];
         if (strcmp(u->name, "autokit") && strcmp(u->name, "debug_logging"))
             continue;
-        if ((applying(u->name) && !u->skip) || reverting(u->name)) {
+        if (applying(u->name) && !u->skip) {
             if (!backup_autokit()) {
                 sc_logw(L"update cancelled: AutoKit backup failed");
-                return FALSE;
+                return SC_RUN_BACKUP_FAILED;
             }
             break;
         }
@@ -295,5 +303,5 @@ BOOL sc_run(void)
         g_prog->done = g_prog->total;
         wcscpy((WCHAR *)g_prog->what, L"Finishing");
     }
-    return TRUE;
+    return SC_RUN_OK;
 }

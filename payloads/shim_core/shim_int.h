@@ -51,6 +51,7 @@ typedef struct {
 } RestoreAct;
 
 enum { SC_APPLY, SC_REVERT };
+typedef enum { SC_RUN_OK, SC_RUN_FAILED, SC_RUN_BACKUP_FAILED } ScRunResult;
 
 extern HANDLE g_log;
 extern BOOL g_reverting, g_uninstalled;
@@ -111,6 +112,6 @@ BOOL applying(const char *name);
 BOOL reverting(const char *name);
 BOOL skipping(const char *name);
 void progress_unit(const char *name, BOOL removing);
-BOOL sc_run(void);
+ScRunResult sc_run(void);
 
 #endif

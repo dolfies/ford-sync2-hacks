@@ -52,7 +52,7 @@ static int g_nmods, g_unnamed;
 static CRITICAL_SECTION g_log_cs;  /* buffer and size counters */
 static CRITICAL_SECTION g_file_cs; /* serialize flushes and protect the buffer being written */
 static char g_buf_a[LOG_BUF], g_buf_b[LOG_BUF], *g_buf = g_buf_a;
-static DWORD g_buf_n, g_dropped;
+static DWORD g_buf_start, g_buf_n, g_dropped;
 static HANDLE g_write_ev;
 static void logf_(const char *fmt, ...);
 
@@ -62,7 +62,7 @@ static void flush_log(void)
     WCHAR dir[MAX_PATH], path[MAX_PATH];
     HANDLE file = INVALID_HANDLE_VALUE;
     char *out;
-    DWORD n, dropped, written = 0, lost = 0;
+    DWORD start, first, n, dropped, written = 0, lost = 0;
     int len;
 
     EnterCriticalSection(&g_file_cs);
@@ -80,18 +80,22 @@ static void flush_log(void)
 
     EnterCriticalSection(&g_log_cs);
     out = g_buf;
+    start = g_buf_start;
     n = g_buf_n;
     dropped = g_dropped;
     g_buf = g_buf == g_buf_a ? g_buf_b : g_buf_a;
+    g_buf_start = 0;
     g_buf_n = 0;
     g_dropped = 0;
     LeaveCriticalSection(&g_log_cs);
-    if (!WriteFile(file, out, n, &written, NULL) || written != n) {
+    first = start + n > LOG_BUF ? LOG_BUF - start : n;
+    if (!WriteFile(file, out + start, first, &written, NULL) || written != first ||
+        (n > first && (!WriteFile(file, out, n - first, &written, NULL) || written != n - first))) {
         /* Don't retry a batch that might already have been partly appended. */
         lost = n;
     } else if (dropped) {
         char note[80];
-        len = _snprintf(note, sizeof(note), "*** %lu log lines dropped (RAM buffer full) ***\n", dropped);
+        len = _snprintf(note, sizeof(note), "*** %lu older log lines dropped (RAM buffer full) ***\n", dropped);
         WriteFile(file, note, (DWORD)len, &written, NULL);
     }
 
@@ -123,12 +127,25 @@ static DWORD WINAPI log_writer(LPVOID arg)
 
 static void log_append(const char *s, DWORD n)
 {
-    if (g_buf_n + n > LOG_BUF) {
+    DWORD end, first;
+    char ch;
+
+    /* Each append is at most a formatted line (1200 bytes), and may be
+       a fragment. Evict through a newline so flush starts at a line boundary. */
+    while (g_buf_n + n > LOG_BUF) {
+        do {
+            ch = g_buf[g_buf_start];
+            g_buf_start = (g_buf_start + 1) % LOG_BUF;
+            g_buf_n--;
+            g_bytes--;  /* evicted output doesn't count toward the session limit */
+        } while (g_buf_n && ch != '\n');
         if (++g_dropped == 1 && g_write_ev)
             SetEvent(g_write_ev);
-        return;
     }
-    memcpy(g_buf + g_buf_n, s, n);
+    end = (g_buf_start + g_buf_n) % LOG_BUF;
+    first = end + n > LOG_BUF ? LOG_BUF - end : n;
+    memcpy(g_buf + end, s, first);
+    memcpy(g_buf, s + first, n - first);
     g_buf_n += n;
     g_bytes += n;
 }
